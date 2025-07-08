@@ -1,0 +1,264 @@
+pub mod error;
+
+use std::sync::Arc;
+use winit::window::Window;
+use winit::raw_window_handle::RawWindowHandle;
+use vulkano::image::{Image, ImageUsage};
+use vulkano::swapchain::{Surface, Swapchain, SwapchainCreateInfo};
+use vulkano::{Version, VulkanLibrary};
+use vulkano::instance::{Instance, InstanceCreateFlags, InstanceCreateInfo, InstanceExtensions};
+use vulkano::device::physical::{PhysicalDevice, PhysicalDeviceType};
+use vulkano::device::{Device, DeviceCreateInfo, DeviceExtensions, DeviceFeatures, Queue, QueueCreateInfo, QueueFlags};
+use error::RenderError;
+
+pub struct QueueFamilyIndices {
+    graphics: u32,
+}
+
+impl QueueFamilyIndices {
+    fn new(
+        graphics_queue_family_index: u32,
+    ) -> Self {
+        Self {
+            graphics: graphics_queue_family_index,
+        }
+    }
+
+    pub fn graphics(&self) -> u32 {
+        self.graphics
+    }
+    // pub fn present(&self) -> u32 {
+    //     self.present
+    // }
+}
+
+pub struct RenderContext {
+    lib: Arc<VulkanLibrary>,
+    inst: Arc<Instance>,
+    surface: Option<Arc<Surface>>,
+    physical_device: Option<Arc<PhysicalDevice>>,
+    device: Option<Arc<Device>>,
+    queue_family_indices: Option<QueueFamilyIndices>,
+    queue: Option<Arc<Queue>>,
+    swapchain: Option<Arc<Swapchain>>,
+    swapchain_imgs: Option<Vec<Arc<Image>>>
+}
+
+impl RenderContext {
+    fn new(
+        enabled_extensions: InstanceExtensions,
+        enabled_layers: Vec<String>
+    ) -> anyhow::Result<Self> {
+        let lib = VulkanLibrary::new()?;
+        let inst = Instance::new(
+            lib.clone(),
+            InstanceCreateInfo {
+                application_name: Some("idk".to_string()),
+                application_version: Version { major: 0, minor: 1, patch: 0 },
+                engine_name: Some("winit".to_string()),
+                enabled_extensions,
+                enabled_layers,
+                flags: InstanceCreateFlags::ENUMERATE_PORTABILITY,
+                ..Default::default()
+            }
+        )?;
+
+        Ok(Self {
+            lib,
+            inst,
+            surface: None,
+            physical_device: None,
+            device: None,
+            queue_family_indices: None,
+            queue: None,
+            swapchain: None,
+            swapchain_imgs: None
+        })
+    }
+
+    pub fn inst(&self) -> Arc<Instance> {
+        self.inst.clone()
+    }
+    pub fn try_physical_device(&self) -> anyhow::Result<Arc<PhysicalDevice>> {
+        Ok(self.physical_device.as_ref().ok_or(RenderError::UnavailablePhysicalDevice)?.clone())
+    }
+    pub fn try_device(&self) -> anyhow::Result<Arc<Device>> {
+        Ok(self.device.as_ref().ok_or(RenderError::DeviceNotFound)?.clone())
+    }
+    pub fn try_surface(&self) -> anyhow::Result<Arc<Surface>> {
+        Ok(self.surface.as_ref().ok_or(RenderError::UnavailableSurface)?.clone())
+    }
+    pub fn try_swapchain(&self) -> anyhow::Result<Arc<Swapchain>> {
+        Ok(self.swapchain.as_ref().ok_or(RenderError::SwapchainNotFound)?.clone())
+    }
+    pub fn try_swapchain_imgs(&self) -> anyhow::Result<Vec<Arc<Image>>> {
+        Ok(self.swapchain_imgs.as_ref().ok_or(RenderError::SwapchainNotFound)?.clone())
+    }
+
+    pub fn queue_family_indices(&self) -> Option<&QueueFamilyIndices> {
+        self.queue_family_indices.as_ref()
+    }
+
+    pub fn print_all_extensions_name(&self) -> anyhow::Result<()> {
+        self.lib.extension_properties().iter().for_each(|props| println!("{}", props.extension_name));
+
+        Ok(())
+    }
+    pub fn print_all_layers_name(&self) -> anyhow::Result<()> {
+        self.lib.layer_properties()?.for_each(|props| println!("{}", props.name()));
+
+        Ok(())
+    }
+
+    pub fn select_suitable_physical_device(
+        &mut self,
+        surface: Option<Arc<Surface>>,
+        device_extensions: DeviceExtensions,
+        device_features: DeviceFeatures
+    ) -> anyhow::Result<()> {
+        let (
+            physical_device,
+            graphics_queue_family_index
+        ) = self.inst.enumerate_physical_devices()?
+            .filter(|p| p.supported_extensions().contains(&device_extensions) &&
+                p.supported_features().contains(&device_features))
+            .filter_map(|p| p.queue_family_properties().iter().enumerate()
+                .position(|(i, q)| q.queue_flags.contains(QueueFlags::GRAPHICS) &&
+                    (surface.is_none() || surface.as_ref().is_some_and(|s| p.surface_support(i as u32, &s).is_ok())))
+                .map(|q| (p, q as u32))
+            ).min_by_key(|(p, _)| match p.properties().device_type {
+                PhysicalDeviceType::DiscreteGpu => 0,
+                PhysicalDeviceType::IntegratedGpu => 1,
+                PhysicalDeviceType::VirtualGpu => 2,
+                PhysicalDeviceType::Cpu => 3,
+                _ => 4
+            }).ok_or(RenderError::UnavailablePhysicalDevice)?;
+
+        self.surface = surface;
+        self.physical_device = Some(physical_device);
+        self.queue_family_indices = Some(QueueFamilyIndices::new(graphics_queue_family_index));
+
+        Ok(())
+    }
+
+    pub fn print_physical_device_info(&self) -> anyhow::Result<()> {
+        let physical_device = self.try_physical_device()?;
+        let props = physical_device.properties();
+        println!(
+            "Physical device: `{}` (Driver: `{} {}`, Vulkan API version: {})",
+            props.device_name,
+            props.driver_name.clone().unwrap_or("Unknown".to_string()),
+            props.driver_info.clone().unwrap_or("Unknown".to_string()),
+            props.api_version
+        );
+
+        Ok(())
+    }
+
+    pub fn create_device(
+        &mut self,
+        device_extensions: DeviceExtensions,
+        device_features: DeviceFeatures
+    ) -> anyhow::Result<()> {
+        let physical_device = self.try_physical_device()?;
+
+        let indices = self.queue_family_indices().ok_or(RenderError::UnavailablePhysicalDevice)?;
+        let queue_create_infos = vec![
+            QueueCreateInfo {
+                queue_family_index: indices.graphics(),
+                ..Default::default()
+            }
+        ];
+        // if self.surface.is_some() && indices.graphics() != indices.present() {
+        //     queue_create_infos.push(
+        //         QueueCreateInfo {
+        //             queue_family_index: indices.present(),
+        //             ..Default::default()
+        //         }
+        //     );
+        // }
+
+        let (device, mut queues) = Device::new(
+            physical_device.clone(),
+            DeviceCreateInfo {
+                queue_create_infos,
+                enabled_extensions: device_extensions,
+                enabled_features: device_features,
+                ..Default::default()
+            }
+        )?;
+
+        self.device = Some(device);
+        self.queue = Some(queues.next().ok_or(RenderError::UnavailableQueue)?);
+
+        Ok(())
+    }
+
+    pub fn create_swapchain(&mut self, window: Arc<Window>) -> anyhow::Result<()> {
+        let caps = self.try_physical_device()?
+            .surface_capabilities(self.try_surface()?.as_ref(), Default::default())?;
+        
+        let dims = window.inner_size();
+        let composite_alpha = caps.supported_composite_alpha.into_iter().next().unwrap();
+        let image_format = self.try_physical_device()?
+            .surface_formats(self.try_surface()?.as_ref(), Default::default())
+            .unwrap()[0].0;
+
+        let (mut swapchain, imgs) = Swapchain::new(
+            self.try_device()?,
+            self.try_surface()?,
+            SwapchainCreateInfo {
+                min_image_count: caps.min_image_count + 1,
+                image_format,
+                image_extent: dims.into(),
+                image_usage: ImageUsage::COLOR_ATTACHMENT,
+                composite_alpha,
+                ..Default::default()
+            }
+        )?;
+
+        self.swapchain = Some(swapchain);
+        self.swapchain_imgs = Some(imgs);
+
+        Ok(())
+    }
+}
+
+pub struct Renderer {
+    ctx: RenderContext
+}
+
+impl Renderer {
+    pub fn new(
+        enabled_extensions: Option<InstanceExtensions>,
+        enabled_layers: Option<Vec<String>>
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            ctx: RenderContext::new(
+                enabled_extensions.unwrap_or(InstanceExtensions {
+                    khr_surface: true,
+                    ..InstanceExtensions::empty()
+                }),
+                enabled_layers.unwrap_or(vec![])
+            )?
+        })
+    }
+
+    pub fn ctx(&mut self) -> &mut RenderContext {
+        &mut self.ctx
+    }
+
+    pub fn get_platform_surface_inst_extensions(raw_window_handle: &RawWindowHandle) -> InstanceExtensions {
+        match raw_window_handle {
+            RawWindowHandle::Win32(_) |
+            RawWindowHandle::WinRt(_) => InstanceExtensions { khr_win32_surface: true, ..InstanceExtensions::empty() },
+            RawWindowHandle::Xcb(_) => InstanceExtensions { khr_xcb_surface: true, ..InstanceExtensions::empty() },
+            RawWindowHandle::Xlib(_) => InstanceExtensions { khr_xlib_surface: true, ..InstanceExtensions::empty() },
+            RawWindowHandle::Wayland(_) => InstanceExtensions { khr_wayland_surface: true, ..InstanceExtensions::empty() },
+            RawWindowHandle::AppKit(_) => InstanceExtensions { mvk_macos_surface: true, ..InstanceExtensions::empty() },
+            RawWindowHandle::UiKit(_) => InstanceExtensions { mvk_ios_surface: true, ..InstanceExtensions::empty() },
+            RawWindowHandle::AndroidNdk(_) => InstanceExtensions { khr_android_surface: true, ..InstanceExtensions::empty() },
+            _ => InstanceExtensions::empty()
+        }
+    }
+}
