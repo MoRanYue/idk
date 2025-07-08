@@ -204,7 +204,7 @@ impl RenderContext {
             .surface_formats(self.try_surface()?.as_ref(), Default::default())
             .unwrap()[0].0;
 
-        let (mut swapchain, imgs) = Swapchain::new(
+        let (swapchain, imgs) = Swapchain::new(
             self.try_device()?,
             self.try_surface()?,
             SwapchainCreateInfo {

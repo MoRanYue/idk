@@ -1,12 +1,11 @@
 pub mod error;
 
 use std::sync::Arc;
-use std::thread::{self, Thread};
 use vulkano::device::{DeviceExtensions, DeviceFeatures};
 use vulkano::instance::{Instance, InstanceExtensions};
 use vulkano::swapchain::Surface;
 use winit::application::ApplicationHandler;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::ActiveEventLoop;
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{Window, WindowId};
 use winit::event::WindowEvent;
@@ -81,7 +80,7 @@ impl ApplicationHandler for App {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        window_id: WindowId,
+        _window_id: WindowId,
         event: WindowEvent,
     ) {
         match event {
