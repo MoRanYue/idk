@@ -1,8 +1,10 @@
 pub mod error;
+pub mod shaders;
 
 use std::sync::Arc;
 use winit::window::Window;
 use winit::raw_window_handle::RawWindowHandle;
+use vulkano::image::view::{ImageView, ImageViewCreateInfo};
 use vulkano::image::{Image, ImageUsage};
 use vulkano::swapchain::{Surface, Swapchain, SwapchainCreateInfo};
 use vulkano::{Version, VulkanLibrary};
@@ -41,7 +43,8 @@ pub struct RenderContext {
     queue_family_indices: Option<QueueFamilyIndices>,
     queue: Option<Arc<Queue>>,
     swapchain: Option<Arc<Swapchain>>,
-    swapchain_imgs: Option<Vec<Arc<Image>>>
+    swapchain_images: Option<Vec<Arc<Image>>>,
+    swapchain_image_views: Option<Vec<Arc<ImageView>>>
 }
 
 impl RenderContext {
@@ -72,7 +75,8 @@ impl RenderContext {
             queue_family_indices: None,
             queue: None,
             swapchain: None,
-            swapchain_imgs: None
+            swapchain_images: None,
+            swapchain_image_views: None
         })
     }
 
@@ -91,8 +95,11 @@ impl RenderContext {
     pub fn try_swapchain(&self) -> anyhow::Result<Arc<Swapchain>> {
         Ok(self.swapchain.as_ref().ok_or(RenderError::SwapchainNotFound)?.clone())
     }
-    pub fn try_swapchain_imgs(&self) -> anyhow::Result<Vec<Arc<Image>>> {
-        Ok(self.swapchain_imgs.as_ref().ok_or(RenderError::SwapchainNotFound)?.clone())
+    pub fn try_swapchain_images(&self) -> anyhow::Result<Vec<Arc<Image>>> {
+        Ok(self.swapchain_images.as_ref().ok_or(RenderError::SwapchainNotFound)?.clone())
+    }
+    pub fn try_queue(&self) -> anyhow::Result<Arc<Queue>> {
+        Ok(self.queue.as_ref().ok_or(RenderError::UnavailableQueue)?.clone())
     }
 
     pub fn queue_family_indices(&self) -> Option<&QueueFamilyIndices> {
@@ -124,7 +131,7 @@ impl RenderContext {
                 p.supported_features().contains(&device_features))
             .filter_map(|p| p.queue_family_properties().iter().enumerate()
                 .position(|(i, q)| q.queue_flags.contains(QueueFlags::GRAPHICS) &&
-                    (surface.is_none() || surface.as_ref().is_some_and(|s| p.surface_support(i as u32, &s).is_ok())))
+                    (surface.is_none() || surface.as_ref().is_some_and(|s| p.surface_support(i as u32, &s).is_ok_and(|b| b))))
                 .map(|q| (p, q as u32))
             ).min_by_key(|(p, _)| match p.properties().device_type {
                 PhysicalDeviceType::DiscreteGpu => 0,
@@ -204,7 +211,7 @@ impl RenderContext {
             .surface_formats(self.try_surface()?.as_ref(), Default::default())
             .unwrap()[0].0;
 
-        let (swapchain, imgs) = Swapchain::new(
+        let (swapchain, images) = Swapchain::new(
             self.try_device()?,
             self.try_surface()?,
             SwapchainCreateInfo {
@@ -218,7 +225,48 @@ impl RenderContext {
         )?;
 
         self.swapchain = Some(swapchain);
-        self.swapchain_imgs = Some(imgs);
+        self.swapchain_images = Some(images);
+
+        Ok(())
+    }
+
+    pub fn create_image_view(image: Arc<Image>) -> anyhow::Result<Arc<ImageView>> {
+        // ImageViewCreateInfo {
+        //     view_type: Dim2d,
+        //     format: B8G8R8A8_UNORM,
+        //     component_mapping: ComponentMapping {
+        //         r: Identity,
+        //         g: Identity,
+        //         b: Identity,
+        //         a: Identity
+        //     },
+        //     subresource_range: ImageSubresourceRange {
+        //         aspects: COLOR,
+        //         mip_levels: 0..1,
+        //         array_layers: 0..1
+        //     },
+        //     usage: empty(),
+        //     sampler_ycbcr_conversion: None
+        // }
+
+        Ok(ImageView::new(
+            image.clone(),
+            ImageViewCreateInfo::from_image(image.as_ref())
+        )?)
+    }
+
+    pub fn create_image_views_for_swapchain_images(&mut self) -> anyhow::Result<()> {
+        self.swapchain_image_views = Some(vec![]);
+        for i in self.try_swapchain_images()? {
+            let image_view = match RenderContext::create_image_view(i.clone()) {
+                Ok(i) => i,
+                Err(err) => {
+                    self.swapchain_image_views = None;
+                    return Err(err);
+                }
+            };
+            self.swapchain_image_views.as_mut().unwrap().push(image_view);
+        }
 
         Ok(())
     }
@@ -255,7 +303,7 @@ impl Renderer {
             RawWindowHandle::Xcb(_) => InstanceExtensions { khr_xcb_surface: true, ..InstanceExtensions::empty() },
             RawWindowHandle::Xlib(_) => InstanceExtensions { khr_xlib_surface: true, ..InstanceExtensions::empty() },
             RawWindowHandle::Wayland(_) => InstanceExtensions { khr_wayland_surface: true, ..InstanceExtensions::empty() },
-            RawWindowHandle::AppKit(_) => InstanceExtensions { mvk_macos_surface: true, ..InstanceExtensions::empty() },
+            RawWindowHandle::AppKit(_) => InstanceExtensions { ext_metal_surface: true, ..InstanceExtensions::empty() },
             RawWindowHandle::UiKit(_) => InstanceExtensions { mvk_ios_surface: true, ..InstanceExtensions::empty() },
             RawWindowHandle::AndroidNdk(_) => InstanceExtensions { khr_android_surface: true, ..InstanceExtensions::empty() },
             _ => InstanceExtensions::empty()

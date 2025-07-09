@@ -11,6 +11,7 @@ use winit::window::{Window, WindowId};
 use winit::event::WindowEvent;
 use error::AppError;
 use crate::render::Renderer;
+use crate::render::shaders::SimpleShader;
 
 #[derive(Default)]
 pub struct App {
@@ -20,18 +21,25 @@ pub struct App {
 }
 
 impl App {
-    pub fn window(&self) -> Option<Arc<Window>> {
-        self.window.clone()
+    pub fn try_window(&self) -> anyhow::Result<Arc<Window>> {
+        Ok(self.window.as_ref().ok_or(AppError::WindowHasNotBeenCreated)?.clone())
     }
-    pub fn renderer(&self) -> Option<Arc<Renderer>> {
-        self.renderer.clone()
+    pub fn try_renderer(&self) -> anyhow::Result<Arc<Renderer>> {
+        Ok(self.renderer.as_ref().ok_or(AppError::RendererHasNotBeenCreated)?.clone())
     }
 
-    pub fn create_renderer(&mut self) -> anyhow::Result<()> {
+    fn setup_window_info(&mut self) -> anyhow::Result<()> {
+        let window = self.try_window()?;
+        window.set_title("IdkVulkanApplication");
+
+        Ok(())
+    }
+
+    fn create_renderer(&mut self) -> anyhow::Result<()> {
         let inst_extensions = InstanceExtensions {
             khr_surface: true,
             ..Renderer::get_platform_surface_inst_extensions(
-                &self.window().ok_or(AppError::WindowHasNotBeenCreated)?.window_handle()?.as_raw()
+                &self.try_window()?.window_handle()?.as_raw()
             )
         };
 
@@ -51,16 +59,20 @@ impl App {
         ctx.select_suitable_physical_device(self.surface.clone(), device_extensions, device_features)?;
         ctx.print_physical_device_info()?;
         ctx.create_device(device_extensions, device_features)?;
+        ctx.create_swapchain(self.try_window()?)?;
+        ctx.create_image_views_for_swapchain_images()?;
+
+        // let shader = SimpleShader::load(ctx.try_device()?)?;
 
         self.renderer = Some(Arc::new(renderer));
 
         Ok(())
     }
 
-    pub fn create_surface(&mut self, inst: Arc<Instance>) -> anyhow::Result<()> {
+    fn create_surface(&mut self, inst: Arc<Instance>) -> anyhow::Result<()> {
         self.surface = Some(Surface::from_window(
             inst,
-            self.window().unwrap()
+            self.try_window()?
         )?);
 
         Ok(())
@@ -74,6 +86,7 @@ impl ApplicationHandler for App {
                 .expect("Failed to create a window")
         ));
 
+        self.setup_window_info().unwrap();
         self.create_renderer().expect("Failed to create a renderer");
     }
 
