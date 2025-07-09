@@ -2,16 +2,28 @@ pub mod error;
 pub mod shaders;
 
 use std::sync::Arc;
+use vulkano::pipeline::graphics::viewport::{Scissor, Viewport, ViewportState};
 use winit::window::Window;
 use winit::raw_window_handle::RawWindowHandle;
+use vulkano::format::Format;
+use vulkano::render_pass::{Framebuffer, FramebufferCreateInfo, RenderPass, Subpass};
+use vulkano::pipeline::graphics::input_assembly::{InputAssemblyState, PrimitiveTopology};
+use vulkano::pipeline::graphics::vertex_input::VertexInputState;
+use vulkano::pipeline::graphics::multisample::MultisampleState;
+use vulkano::pipeline::graphics::rasterization::{CullMode, FrontFace, PolygonMode, RasterizationState};
+use vulkano::pipeline::graphics::color_blend::{ColorBlendAttachmentState, ColorBlendState};
+use vulkano::pipeline::graphics::GraphicsPipelineCreateInfo;
+use vulkano::pipeline::layout::{PipelineDescriptorSetLayoutCreateInfo, PipelineLayoutCreateInfo};
+use vulkano::pipeline::{GraphicsPipeline, PipelineLayout, PipelineShaderStageCreateInfo};
 use vulkano::image::view::{ImageView, ImageViewCreateInfo};
-use vulkano::image::{Image, ImageUsage};
+use vulkano::image::{Image, ImageUsage, SampleCount};
 use vulkano::swapchain::{Surface, Swapchain, SwapchainCreateInfo};
 use vulkano::{Version, VulkanLibrary};
 use vulkano::instance::{Instance, InstanceCreateFlags, InstanceCreateInfo, InstanceExtensions};
 use vulkano::device::physical::{PhysicalDevice, PhysicalDeviceType};
 use vulkano::device::{Device, DeviceCreateInfo, DeviceExtensions, DeviceFeatures, Queue, QueueCreateInfo, QueueFlags};
 use error::RenderError;
+use shaders::SimpleShader;
 
 pub struct QueueFamilyIndices {
     graphics: u32,
@@ -44,7 +56,9 @@ pub struct RenderContext {
     queue: Option<Arc<Queue>>,
     swapchain: Option<Arc<Swapchain>>,
     swapchain_images: Option<Vec<Arc<Image>>>,
-    swapchain_image_views: Option<Vec<Arc<ImageView>>>
+    swapchain_image_views: Option<Vec<Arc<ImageView>>>,
+    swapchain_framebuffers: Option<Vec<Arc<Framebuffer>>>,
+    render_process: Option<Arc<RenderProcess>>
 }
 
 impl RenderContext {
@@ -76,7 +90,9 @@ impl RenderContext {
             queue: None,
             swapchain: None,
             swapchain_images: None,
-            swapchain_image_views: None
+            swapchain_image_views: None,
+            swapchain_framebuffers: None,
+            render_process: None
         })
     }
 
@@ -98,8 +114,17 @@ impl RenderContext {
     pub fn try_swapchain_images(&self) -> anyhow::Result<Vec<Arc<Image>>> {
         Ok(self.swapchain_images.as_ref().ok_or(RenderError::SwapchainNotFound)?.clone())
     }
+    pub fn try_swapchain_image_views(&self) -> anyhow::Result<Vec<Arc<ImageView>>> {
+        Ok(self.swapchain_image_views.as_ref().ok_or(RenderError::SwapchainImageViewsHaveNotBeenCreated)?.clone())
+    }
+    pub fn try_swapchain_framebuffers(&self) -> anyhow::Result<Vec<Arc<Framebuffer>>> {
+        Ok(self.swapchain_framebuffers.as_ref().ok_or(RenderError::SwapchainFramebuffersHaveNotBeenCreated)?.clone())
+    }
     pub fn try_queue(&self) -> anyhow::Result<Arc<Queue>> {
         Ok(self.queue.as_ref().ok_or(RenderError::UnavailableQueue)?.clone())
+    }
+    fn try_render_process(&self) -> anyhow::Result<Arc<RenderProcess>> {
+        Ok(self.render_process.as_ref().ok_or(RenderError::RenderProcessNotFound)?.clone())
     }
 
     pub fn queue_family_indices(&self) -> Option<&QueueFamilyIndices> {
@@ -256,19 +281,165 @@ impl RenderContext {
     }
 
     pub fn create_image_views_for_swapchain_images(&mut self) -> anyhow::Result<()> {
-        self.swapchain_image_views = Some(vec![]);
-        for i in self.try_swapchain_images()? {
-            let image_view = match RenderContext::create_image_view(i.clone()) {
-                Ok(i) => i,
-                Err(err) => {
-                    self.swapchain_image_views = None;
-                    return Err(err);
-                }
-            };
-            self.swapchain_image_views.as_mut().unwrap().push(image_view);
-        }
+        self.swapchain_image_views = {
+            let mut image_views = vec![];
+            for i in self.try_swapchain_images()? {
+                let image_view = match RenderContext::create_image_view(i.clone()) {
+                    Ok(i) => i,
+                    Err(err) => {
+                        return Err(err);
+                    }
+                };
+                image_views.push(image_view);
+            }
+
+            Some(image_views)
+        };
 
         Ok(())
+    }
+
+    pub fn create_render_process_to_swapchain_images(&mut self, width: u16, height: u16) -> anyhow::Result<()> {
+        self.render_process = Some(Arc::new(RenderProcess::new(
+            self.try_device()?,
+            width,
+            height,
+            self.try_swapchain()?.image_format()
+        )?));
+
+        Ok(())
+    }
+
+    pub fn create_framebuffer(render_pass: Arc<RenderPass>, image_view: Arc<ImageView>) -> anyhow::Result<Arc<Framebuffer>> {
+        Ok(Framebuffer::new(
+            render_pass,
+            FramebufferCreateInfo {
+                attachments: vec![image_view],
+                // extent: [0, 0],
+                // layers: 1,
+                ..Default::default()
+            }
+        )?)
+    }
+
+    pub fn create_framebuffers_for_swapchain_images(&mut self) -> anyhow::Result<()> {
+        self.swapchain_framebuffers = {
+            let mut framebuffers = vec![];
+            for i in self.try_swapchain_image_views()? {
+                let framebuffer = match RenderContext::create_framebuffer(
+                    self.try_render_process()?.render_pass(),
+                    i
+                ) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        return Err(err);
+                    }
+                };
+                framebuffers.push(framebuffer);
+            }
+
+            Some(framebuffers)
+        };
+
+        Ok(())
+    }
+}
+
+struct RenderProcess {
+    shader: SimpleShader,
+    pipeline: Arc<GraphicsPipeline>,
+    render_pass: Arc<RenderPass>
+}
+
+impl RenderProcess {
+    fn new<T: Into<f32> + Into<u32> + Copy>(device: Arc<Device>, width: T, height: T, format: Format) -> anyhow::Result<Self> {
+        let shader = SimpleShader::load(device.clone())?;
+
+        let stages = [
+            PipelineShaderStageCreateInfo::new(shader.vs_entry_point()?),
+            PipelineShaderStageCreateInfo::new(shader.fs_entry_point()?)
+        ].into_iter().collect();
+
+        let layout_create_info = PipelineDescriptorSetLayoutCreateInfo::from_stages(&stages)
+            .into_pipeline_layout_create_info(device.clone())?;
+        // println!("{:?}", layout_create_info);
+        let layout = PipelineLayout::new(
+            device.clone(),
+            layout_create_info
+            // PipelineLayoutCreateInfo::default()
+        )?;
+
+        let render_pass = vulkano::single_pass_renderpass!(
+            device.clone(),
+            attachments: {
+                color: {
+                    format: format,
+                    samples: 1,
+                    load_op: Clear,
+                    store_op: Store
+                }
+            },
+            pass: {
+                color: [color],
+                depth_stencil: {}
+            }
+        )?;
+
+        // let subpass = Subpass::from(render_pass.clone(), 0)
+        //     .ok_or(RenderError::SubpassIdOutOfBound { id: 0 })?;
+        let subpass = render_pass.clone().first_subpass();
+
+        let pipeline = GraphicsPipeline::new(
+            device,
+            None,
+            GraphicsPipelineCreateInfo {
+                stages,
+                input_assembly_state: Some(InputAssemblyState {
+                    topology: PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                }),
+                vertex_input_state: Some(VertexInputState::new()),
+                rasterization_state: Some(RasterizationState {
+                    cull_mode: CullMode::Back,
+                    front_face: FrontFace::CounterClockwise,
+                    polygon_mode: PolygonMode::Fill,
+                    ..Default::default()
+                }),
+                multisample_state: Some(MultisampleState {
+                    rasterization_samples: SampleCount::Sample1,
+                    ..Default::default()
+                }),
+                color_blend_state: Some(ColorBlendState::with_attachment_states(
+                    subpass.num_color_attachments(),
+                    ColorBlendAttachmentState::default(),
+                )),
+                viewport_state: Some(ViewportState {
+                    viewports: [Viewport {
+                        offset: [0.0, 0.0],
+                        extent: [width.into(), height.into()],
+                        depth_range: 0.0..=1.0
+                    }].into_iter().collect(),
+                    scissors: [Scissor {
+                        offset: [0, 0],
+                        extent: [width.into(), height.into()],
+                        ..Default::default()
+                    }].into_iter().collect(),
+                    ..Default::default()
+                }),
+                subpass: Some(subpass.into()),
+                ..GraphicsPipelineCreateInfo::layout(layout)
+            }
+        )?;
+
+        Ok(Self {
+            shader,
+            pipeline,
+            render_pass
+        })
+    }
+
+    fn render_pass(&self) -> Arc<RenderPass> {
+        self.render_pass.clone()
     }
 }
 

@@ -5,5 +5,7 @@ pub enum AppError {
     #[error("The window has not been created")]
     WindowHasNotBeenCreated,
     #[error("The renderer has not been created")]
-    RendererHasNotBeenCreated
+    RendererHasNotBeenCreated,
+    #[error("Unknown")]
+    Unknown
 }

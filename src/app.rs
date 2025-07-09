@@ -1,17 +1,21 @@
 pub mod error;
 
 use std::sync::Arc;
+use std::iter;
+use std::fmt::Display;
 use vulkano::device::{DeviceExtensions, DeviceFeatures};
 use vulkano::instance::{Instance, InstanceExtensions};
 use vulkano::swapchain::Surface;
 use winit::application::ApplicationHandler;
 use winit::event_loop::ActiveEventLoop;
-use winit::raw_window_handle::HasWindowHandle;
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowId};
 use winit::event::WindowEvent;
 use error::AppError;
 use crate::render::Renderer;
-use crate::render::shaders::SimpleShader;
+use crate::render::error::RenderError;
+#[cfg(windows)]
+use windows::core::PCWSTR;
 
 #[derive(Default)]
 pub struct App {
@@ -62,7 +66,12 @@ impl App {
         ctx.create_swapchain(self.try_window()?)?;
         ctx.create_image_views_for_swapchain_images()?;
 
-        // let shader = SimpleShader::load(ctx.try_device()?)?;
+        let window = unsafe { self.try_window().unwrap_unchecked() };
+        
+        let size = window.inner_size();
+        ctx.create_render_process_to_swapchain_images(size.width.try_into()?, size.height.try_into()?)?;
+
+        let device = unsafe { ctx.try_device().unwrap_unchecked() };
 
         self.renderer = Some(Arc::new(renderer));
 
@@ -77,6 +86,45 @@ impl App {
 
         Ok(())
     }
+    
+    #[cfg(windows)]
+    pub fn message_box(&self, caption: &str, text: &str) {
+        unsafe {
+            use std::ffi::c_void;
+            use windows::Win32::UI::WindowsAndMessaging::{self, MESSAGEBOX_STYLE};
+            use windows::Win32::Foundation::HWND;
+
+            WindowsAndMessaging::MessageBoxW(
+                self.try_window().unwrap().window_handle().ok()
+                    .and_then(|handle| {
+                        if let RawWindowHandle::Win32(handle) = handle.as_raw() {
+                            Some(HWND(isize::from(handle.hwnd) as *mut c_void))
+                        }
+                        else {
+                            None
+                        }
+                    }),
+                to_pcwstr(text),
+                to_pcwstr(caption),
+                MESSAGEBOX_STYLE::default()
+            );
+        }
+    }
+
+    pub fn ok_or_print_err<T, E: Display>(&self, result: Result<T, E>) -> Option<T> {
+        match result {
+            Ok(v) => Some(v),
+            Err(err) => {
+                if cfg!(windows) {
+                    self.message_box("Error", err.to_string().as_str());
+                }
+
+                eprintln!("Error: {}", err);
+
+                None
+            },
+        }
+    }
 }
 
 impl ApplicationHandler for App {
@@ -87,7 +135,9 @@ impl ApplicationHandler for App {
         ));
 
         self.setup_window_info().unwrap();
-        self.create_renderer().expect("Failed to create a renderer");
+
+        let result = self.create_renderer();
+        self.ok_or_print_err(result);
     }
 
     fn window_event(
@@ -107,4 +157,9 @@ impl ApplicationHandler for App {
             _ => ()
         }
     }
+}
+
+#[cfg(windows)]
+pub fn to_pcwstr(str: &str) -> PCWSTR {
+    PCWSTR(str.encode_utf16().chain(iter::once(0)).collect::<Vec<u16>>().as_ptr())
 }

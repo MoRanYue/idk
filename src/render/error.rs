@@ -13,5 +13,13 @@ pub enum RenderError {
     #[error("A surface does not exist")]
     UnavailableSurface,
     #[error("A swapchain does not exist")]
-    SwapchainNotFound
+    SwapchainNotFound,
+    #[error("`ImageView`s for the images of swapchain have not been created")]
+    SwapchainImageViewsHaveNotBeenCreated,
+    #[error("`Framebuffers`s for the images of swapchain have not been created")]
+    SwapchainFramebuffersHaveNotBeenCreated,
+    #[error("Failed to pack subpass because of the ID {id} is out of bound")]
+    SubpassIdOutOfBound { id: u32 },
+    #[error("A render process does not exist")]
+    RenderProcessNotFound
 }
