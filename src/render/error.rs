@@ -14,12 +14,22 @@ pub enum RenderError {
     UnavailableSurface,
     #[error("A swapchain does not exist")]
     SwapchainNotFound,
-    #[error("`ImageView`s for the images of swapchain have not been created")]
+    #[error("The swapchain is out of date")]
+    SwapchainOutOfDate,
+    #[error("Image views for the images of swapchain have not been created")]
     SwapchainImageViewsHaveNotBeenCreated,
-    #[error("`Framebuffers`s for the images of swapchain have not been created")]
+    #[error("Framebuffers for the images of swapchain have not been created")]
     SwapchainFramebuffersHaveNotBeenCreated,
+    #[error("Command buffers for the framebuffers of swapchain images have not been created")]
+    SwapchainCommandBuffersHaveNotBeenCreated,
     #[error("Failed to pack subpass because of the ID {id} is out of bound")]
     SubpassIdOutOfBound { id: u32 },
     #[error("A render process does not exist")]
-    RenderProcessNotFound
+    RenderProcessNotFound,
+    #[error("A command allocator has not been created")]
+    CommandAllocatorHasNotBeenCreated,
+    #[error("The surface is unsupported")]
+    UnsupportedSurface,
+    #[error("Frame index `{index}` is out of bound")]
+    FrameIndexOutOfBound { index: usize }
 }

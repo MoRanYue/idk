@@ -2,11 +2,12 @@ pub mod error;
 pub mod shaders;
 
 use std::sync::Arc;
-use vulkano::pipeline::graphics::viewport::{Scissor, Viewport, ViewportState};
+use std::iter::{self, Cycle};
 use winit::window::Window;
 use winit::raw_window_handle::RawWindowHandle;
-use vulkano::format::Format;
+use vulkano::format::{ClearValue, Format};
 use vulkano::render_pass::{Framebuffer, FramebufferCreateInfo, RenderPass, Subpass};
+use vulkano::pipeline::graphics::viewport::{Scissor, Viewport, ViewportState};
 use vulkano::pipeline::graphics::input_assembly::{InputAssemblyState, PrimitiveTopology};
 use vulkano::pipeline::graphics::vertex_input::VertexInputState;
 use vulkano::pipeline::graphics::multisample::MultisampleState;
@@ -17,13 +18,43 @@ use vulkano::pipeline::layout::{PipelineDescriptorSetLayoutCreateInfo, PipelineL
 use vulkano::pipeline::{GraphicsPipeline, PipelineLayout, PipelineShaderStageCreateInfo};
 use vulkano::image::view::{ImageView, ImageViewCreateInfo};
 use vulkano::image::{Image, ImageUsage, SampleCount};
-use vulkano::swapchain::{Surface, Swapchain, SwapchainCreateInfo};
-use vulkano::{Version, VulkanLibrary};
+use vulkano::swapchain::{self, PresentFuture, Surface, Swapchain, SwapchainAcquireFuture, SwapchainCreateInfo, SwapchainPresentInfo};
+use vulkano::{Validated, Version, VulkanError, VulkanLibrary};
 use vulkano::instance::{Instance, InstanceCreateFlags, InstanceCreateInfo, InstanceExtensions};
 use vulkano::device::physical::{PhysicalDevice, PhysicalDeviceType};
 use vulkano::device::{Device, DeviceCreateInfo, DeviceExtensions, DeviceFeatures, Queue, QueueCreateInfo, QueueFlags};
+use vulkano::command_buffer::allocator::{StandardCommandBufferAllocator, StandardCommandBufferAllocatorCreateInfo};
+use vulkano::command_buffer::{AutoCommandBufferBuilder, CommandBufferExecFuture, CommandBufferUsage, PrimaryAutoCommandBuffer, RenderPassBeginInfo, SubpassBeginInfo, SubpassContents};
+use vulkano::sync::future::{FenceSignalFuture, JoinFuture, NowFuture};
+use vulkano::sync::{self, GpuFuture};
 use error::RenderError;
 use shaders::SimpleShader;
+
+pub struct FramesInFlight<T: GpuFuture> {
+    futures: Vec<Arc<T>>,
+    frame_index: usize
+}
+
+impl<T: GpuFuture> FramesInFlight<T> {
+    pub fn new(frames_count: Option<usize>) -> Self {
+        Self {
+            futures: match frames_count {
+                Some(len) => Vec::with_capacity(len),
+                None => vec![]
+            },
+            frame_index: 0
+        }
+    }
+}
+
+impl<T: GpuFuture> Iterator for FramesInFlight<T> {
+    type Item = Arc<T>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.frame_index = (self.frame_index + 1) % self.futures.len();
+        self.futures.get(self.frame_index).map(|f| f.clone())
+    }
+}
 
 pub struct QueueFamilyIndices {
     graphics: u32,
@@ -46,6 +77,18 @@ impl QueueFamilyIndices {
     // }
 }
 
+type RenderPresentFuture = FenceSignalFuture<
+    PresentFuture<
+        CommandBufferExecFuture<
+            JoinFuture<
+                NowFuture,
+                SwapchainAcquireFuture
+            >
+        >
+    >
+>;
+
+#[allow(unused)]
 pub struct RenderContext {
     lib: Arc<VulkanLibrary>,
     inst: Arc<Instance>,
@@ -58,7 +101,11 @@ pub struct RenderContext {
     swapchain_images: Option<Vec<Arc<Image>>>,
     swapchain_image_views: Option<Vec<Arc<ImageView>>>,
     swapchain_framebuffers: Option<Vec<Arc<Framebuffer>>>,
-    render_process: Option<Arc<RenderProcess>>
+    swapchain_command_buffers: Option<Vec<Arc<PrimaryAutoCommandBuffer>>>,
+    frames_in_flight: Option<FramesInFlight<RenderPresentFuture>>,
+    render_process: Option<Arc<RenderProcess>>,
+    // command_pool: Option<Arc<CommandPool>>,
+    command_buffer_allocator: Option<Arc<StandardCommandBufferAllocator>>,
 }
 
 impl RenderContext {
@@ -92,7 +139,11 @@ impl RenderContext {
             swapchain_images: None,
             swapchain_image_views: None,
             swapchain_framebuffers: None,
-            render_process: None
+            swapchain_command_buffers: None,
+            frames_in_flight: None,
+            render_process: None,
+            // command_pool: None
+            command_buffer_allocator: None,
         })
     }
 
@@ -104,6 +155,9 @@ impl RenderContext {
     }
     pub fn try_device(&self) -> anyhow::Result<Arc<Device>> {
         Ok(self.device.as_ref().ok_or(RenderError::DeviceNotFound)?.clone())
+    }
+    pub fn try_queue_family_indices(&self) -> anyhow::Result<&QueueFamilyIndices> {
+        Ok(self.queue_family_indices.as_ref().ok_or(RenderError::UnavailablePhysicalDevice)?)
     }
     pub fn try_surface(&self) -> anyhow::Result<Arc<Surface>> {
         Ok(self.surface.as_ref().ok_or(RenderError::UnavailableSurface)?.clone())
@@ -120,15 +174,20 @@ impl RenderContext {
     pub fn try_swapchain_framebuffers(&self) -> anyhow::Result<Vec<Arc<Framebuffer>>> {
         Ok(self.swapchain_framebuffers.as_ref().ok_or(RenderError::SwapchainFramebuffersHaveNotBeenCreated)?.clone())
     }
+    fn try_swapchain_command_buffers(&self) -> anyhow::Result<Vec<Arc<PrimaryAutoCommandBuffer>>> {
+        Ok(self.swapchain_command_buffers.as_ref().ok_or(RenderError::SwapchainCommandBuffersHaveNotBeenCreated)?.clone())
+    }
     pub fn try_queue(&self) -> anyhow::Result<Arc<Queue>> {
         Ok(self.queue.as_ref().ok_or(RenderError::UnavailableQueue)?.clone())
     }
     fn try_render_process(&self) -> anyhow::Result<Arc<RenderProcess>> {
         Ok(self.render_process.as_ref().ok_or(RenderError::RenderProcessNotFound)?.clone())
     }
-
-    pub fn queue_family_indices(&self) -> Option<&QueueFamilyIndices> {
-        self.queue_family_indices.as_ref()
+    // fn try_command_pool(&self) -> anyhow::Result<Arc<CommandPool>> {
+    //     Ok(self.command_pool.as_ref().ok_or(RenderError::CommandPoolHasNotBeenCreated)?.clone())
+    // }
+    fn try_command_buffer_allocator(&self) -> anyhow::Result<Arc<StandardCommandBufferAllocator>> {
+        Ok(self.command_buffer_allocator.as_ref().ok_or(RenderError::CommandAllocatorHasNotBeenCreated)?.clone())
     }
 
     pub fn print_all_extensions_name(&self) -> anyhow::Result<()> {
@@ -144,10 +203,14 @@ impl RenderContext {
 
     pub fn select_suitable_physical_device(
         &mut self,
-        surface: Option<Arc<Surface>>,
+        window: Option<Arc<Window>>,
         device_extensions: DeviceExtensions,
         device_features: DeviceFeatures
     ) -> anyhow::Result<()> {
+        if let Some(window) = window.clone() {
+            self.create_surface(window)?;
+        }
+
         let (
             physical_device,
             graphics_queue_family_index
@@ -156,7 +219,7 @@ impl RenderContext {
                 p.supported_features().contains(&device_features))
             .filter_map(|p| p.queue_family_properties().iter().enumerate()
                 .position(|(i, q)| q.queue_flags.contains(QueueFlags::GRAPHICS) &&
-                    (surface.is_none() || surface.as_ref().is_some_and(|s| p.surface_support(i as u32, &s).is_ok_and(|b| b))))
+                    (window.is_none() || self.try_surface().is_ok_and(|s| p.surface_support(i as u32, &s).is_ok_and(|b| b))))
                 .map(|q| (p, q as u32))
             ).min_by_key(|(p, _)| match p.properties().device_type {
                 PhysicalDeviceType::DiscreteGpu => 0,
@@ -166,11 +229,31 @@ impl RenderContext {
                 _ => 4
             }).ok_or(RenderError::UnavailablePhysicalDevice)?;
 
-        self.surface = surface;
         self.physical_device = Some(physical_device);
         self.queue_family_indices = Some(QueueFamilyIndices::new(graphics_queue_family_index));
 
         Ok(())
+    }
+
+    pub fn create_surface(&mut self, window: Arc<Window>) -> anyhow::Result<()> {
+        self.set_surface(Surface::from_window(
+            self.inst(),
+            window
+        )?)
+    }
+
+    pub fn set_surface(&mut self, surface: Arc<Surface>) -> anyhow::Result<()> {
+        if self.try_physical_device()?.surface_support(
+            self.try_queue_family_indices()?.graphics(),
+            surface.as_ref()
+        )? {
+            self.surface = Some(surface);
+
+            Ok(())
+        }
+        else {
+            Err(RenderError::UnsupportedSurface.into())
+        }
     }
 
     pub fn print_physical_device_info(&self) -> anyhow::Result<()> {
@@ -194,7 +277,7 @@ impl RenderContext {
     ) -> anyhow::Result<()> {
         let physical_device = self.try_physical_device()?;
 
-        let indices = self.queue_family_indices().ok_or(RenderError::UnavailablePhysicalDevice)?;
+        let indices = self.try_queue_family_indices()?;
         let queue_create_infos = vec![
             QueueCreateInfo {
                 queue_family_index: indices.graphics(),
@@ -245,12 +328,43 @@ impl RenderContext {
                 image_extent: dims.into(),
                 image_usage: ImageUsage::COLOR_ATTACHMENT,
                 composite_alpha,
+                clipped: true,
                 ..Default::default()
             }
         )?;
 
         self.swapchain = Some(swapchain);
         self.swapchain_images = Some(images);
+
+        Ok(())
+    }
+
+    pub fn recreate_swapchain(&mut self, window: Arc<Window>) -> anyhow::Result<()> {
+        let old_swapchain = self.try_swapchain()?;
+        let (swapchain, images) = match old_swapchain.recreate(SwapchainCreateInfo {
+            image_extent: window.inner_size().into(),
+            ..old_swapchain.create_info()
+        }) {
+            Ok(s) => s,
+            Err(Validated::Error(VulkanError::SurfaceLost)) => {
+                self.create_surface(window.clone())?;
+                return self.recreate_swapchain(window);
+            },
+            Err(err) => return Err(err.into())
+        };
+
+        self.swapchain = Some(swapchain);
+        self.swapchain_images = Some(images);
+
+        if self.try_swapchain_image_views().is_ok() {
+            self.create_image_views_for_swapchain_images()?;
+        }
+        if self.try_swapchain_framebuffers().is_ok() {
+            self.create_framebuffers_for_swapchain_images()?;
+        }
+        if self.try_swapchain_command_buffers().is_ok() {
+            self.create_framebuffers_for_swapchain_images()?;
+        }
 
         Ok(())
     }
@@ -343,8 +457,105 @@ impl RenderContext {
 
         Ok(())
     }
+
+    // pub fn create_command_pool(&mut self) -> anyhow::Result<()> {
+    //     self.command_pool = Some(Arc::new(CommandPool::new(
+    //         self.try_device()?,
+    //         CommandPoolCreateInfo {
+    //             flags: CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
+    //             queue_family_index: self.try_queue_family_indices()?.graphics(),
+    //             ..Default::default()
+    //         }
+    //     )?));
+
+    //     Ok(())
+    // }
+
+    pub fn create_command_buffer_allocator(&mut self) -> anyhow::Result<()> {
+        self.command_buffer_allocator = Some(Arc::new(StandardCommandBufferAllocator::new(
+            self.try_device()?,
+            StandardCommandBufferAllocatorCreateInfo::default()
+        )));
+
+        Ok(())
+    }
+
+    pub fn create_auto_command_buffer_builder(&self, usage: CommandBufferUsage) -> anyhow::Result<AutoCommandBufferBuilder<PrimaryAutoCommandBuffer>> {
+        Ok(AutoCommandBufferBuilder::primary(
+            self.try_command_buffer_allocator()?,
+            self.try_queue_family_indices()?.graphics(),
+            usage
+        )?)
+    }
+
+    pub fn create_command_buffers_for_swapchain_framebuffers(&mut self, clear_values: Vec<Option<ClearValue>>) -> anyhow::Result<()> {
+        self.swapchain_command_buffers = {
+            let mut command_buffers = vec![];
+            for f in self.try_swapchain_framebuffers()? {
+                let mut builder = self.create_auto_command_buffer_builder(CommandBufferUsage::MultipleSubmit)?;
+
+                let render_pass_begin_info = RenderPassBeginInfo {
+                    clear_values: clear_values.clone(),
+                    ..RenderPassBeginInfo::framebuffer(f)
+                };
+                // println!("{:?}", render_pass_begin_info);
+                unsafe {
+                    builder
+                        .begin_render_pass(
+                            render_pass_begin_info,
+                            SubpassBeginInfo {
+                                contents: SubpassContents::Inline,
+                                ..Default::default()
+                            }
+                        )?
+                        .bind_pipeline_graphics(self.try_render_process()?.pipeline())?
+                        // .bind_vertex_buffers(0, vertex_buffer)?
+                        .draw(/* vertex_buffer.len() as u32 */3, 1, 0, 0)?
+                        .end_render_pass(Default::default())?;
+                }
+
+                command_buffers.push(builder.build()?);
+            }
+
+            Some(command_buffers)
+        };
+
+        Ok(())
+    }
+
+    pub fn render(&mut self) -> anyhow::Result<()> {
+        let (image_index, suboptimal, acquire_future) =
+            match swapchain::acquire_next_image(self.try_swapchain()?, None) {
+                Ok(r) => r,
+                Err(Validated::Error(VulkanError::OutOfDate)) => return Err(RenderError::SwapchainOutOfDate.into()),
+                Err(err) => return Err(err.into())
+            };
+            
+        if suboptimal {
+            return Err(RenderError::SwapchainOutOfDate.into());
+        }
+
+        let future = sync::now(self.try_device()?)
+            .join(acquire_future)
+            .then_execute(
+                self.try_queue()?,
+                self.try_swapchain_command_buffers()?[image_index as usize].clone()
+            )?
+            .then_swapchain_present(
+                self.try_queue()?,
+                SwapchainPresentInfo::swapchain_image_index(self.try_swapchain()?, image_index)
+            )
+            .then_signal_fence_and_flush()?;
+
+        future.wait(None)?;
+        
+        // self.try_swapchain()?.wait_for_present(std::num::NonZeroU64::new(1).unwrap(), None)?;
+
+        Ok(())
+    }
 }
 
+#[allow(unused)]
 struct RenderProcess {
     shader: SimpleShader,
     pipeline: Arc<GraphicsPipeline>,
@@ -401,7 +612,7 @@ impl RenderProcess {
                 vertex_input_state: Some(VertexInputState::new()),
                 rasterization_state: Some(RasterizationState {
                     cull_mode: CullMode::Back,
-                    front_face: FrontFace::CounterClockwise,
+                    front_face: FrontFace::Clockwise,
                     polygon_mode: PolygonMode::Fill,
                     ..Default::default()
                 }),
@@ -441,6 +652,9 @@ impl RenderProcess {
     fn render_pass(&self) -> Arc<RenderPass> {
         self.render_pass.clone()
     }
+    fn pipeline(&self) -> Arc<GraphicsPipeline> {
+        self.pipeline.clone()
+    }
 }
 
 pub struct Renderer {
@@ -463,8 +677,11 @@ impl Renderer {
         })
     }
 
-    pub fn ctx(&mut self) -> &mut RenderContext {
+    pub fn mut_ctx(&mut self) -> &mut RenderContext {
         &mut self.ctx
+    }
+    pub fn ctx(&self) -> &RenderContext {
+        &self.ctx
     }
 
     pub fn get_platform_surface_inst_extensions(raw_window_handle: &RawWindowHandle) -> InstanceExtensions {
