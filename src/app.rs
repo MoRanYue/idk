@@ -4,9 +4,7 @@ use std::sync::{Arc, RwLock};
 use std::iter;
 use std::fmt::{Display, Debug};
 use vulkano::device::{DeviceExtensions, DeviceFeatures};
-use vulkano::instance::{Instance, InstanceExtensions};
-use vulkano::swapchain::Surface;
-use vulkano::{Validated, VulkanError};
+use vulkano::instance::InstanceExtensions;
 use winit::application::ApplicationHandler;
 use winit::event_loop::ActiveEventLoop;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -96,7 +94,7 @@ impl App {
     pub fn message_box(&self, caption: &str, text: &str) {
         unsafe {
             use std::ffi::c_void;
-            use windows::Win32::UI::WindowsAndMessaging::{self, MB_ICONERROR, MESSAGEBOX_STYLE};
+            use windows::Win32::UI::WindowsAndMessaging::{self, MB_ICONERROR};
             use windows::Win32::Foundation::HWND;
 
             WindowsAndMessaging::MessageBoxW(
