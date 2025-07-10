@@ -31,5 +31,7 @@ pub enum RenderError {
     #[error("The surface is unsupported")]
     UnsupportedSurface,
     #[error("Frame index `{index}` is out of bound")]
-    FrameIndexOutOfBound { index: usize }
+    FrameIndexOutOfBound { index: usize },
+    #[error("Frames in flight has not been created")]
+    FramesInFlightHasNotBeenCreated
 }

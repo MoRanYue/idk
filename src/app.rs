@@ -6,9 +6,10 @@ use std::fmt::{Display, Debug};
 use vulkano::device::{DeviceExtensions, DeviceFeatures};
 use vulkano::instance::InstanceExtensions;
 use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{Window, WindowId};
+use winit::window::{Window, WindowAttributes, WindowId};
 use winit::event::WindowEvent;
 use error::AppError;
 use crate::render::Renderer;
@@ -33,6 +34,7 @@ impl App {
     fn setup_window_info(&mut self) -> anyhow::Result<()> {
         let window = self.try_window()?;
         window.set_title("IdkVulkanApplication");
+        window.set_min_inner_size(Some(PhysicalSize::new(1, 1)));
 
         Ok(())
     }
@@ -62,8 +64,6 @@ impl App {
         ctx.print_physical_device_info()?;
         ctx.create_device(device_extensions, device_features)?;
 
-        self.setup_swapchain()?;
-
         self.renderer = Some(Arc::new(RwLock::new(renderer)));
 
         Ok(())
@@ -85,18 +85,20 @@ impl App {
         ctx.create_framebuffers_for_swapchain_images()?;
 
         ctx.create_command_buffer_allocator()?;
-        ctx.create_command_buffers_for_swapchain_framebuffers(vec![Some([0.1, 0.1, 0.1, 1.0].into())])?;
+        ctx.create_command_buffers_for_swapchain_framebuffers()?;
+
+        ctx.create_frames_in_flight_for_swapchain()?;
 
         Ok(())
     }
     
     #[cfg(windows)]
     pub fn message_box(&self, caption: &str, text: &str) {
-        unsafe {
-            use std::ffi::c_void;
-            use windows::Win32::UI::WindowsAndMessaging::{self, MB_ICONERROR};
-            use windows::Win32::Foundation::HWND;
+        use std::ffi::c_void;
+        use windows::Win32::UI::WindowsAndMessaging::{self, MB_ICONERROR};
+        use windows::Win32::Foundation::HWND;
 
+        unsafe {
             WindowsAndMessaging::MessageBoxW(
                 self.try_window().unwrap().window_handle().ok()
                     .and_then(|handle| {
@@ -115,11 +117,11 @@ impl App {
     }
 
     pub fn print_err<E: Display + Debug>(&self, err: E) {
+        eprintln!("Error: {:?}", err);
+
         if cfg!(windows) {
             self.message_box("Error", err.to_string().as_str());
         }
-
-        eprintln!("Error: {:?}", err);
     }
 
     pub fn ok_or_print_err<T, E: Display + Debug>(&self, result: Result<T, E>) -> Option<T> {
@@ -137,15 +139,22 @@ impl App {
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.window = Some(Arc::new(
-            event_loop.create_window(Window::default_attributes())
-                .expect("Failed to create a window")
-        ));
+            event_loop.create_window(WindowAttributes::with_visible(Default::default(), false))
+                .expect("Failed to create a window"))
+        );
+
+        let window = unsafe { self.try_window().unwrap_unchecked() };
 
         self.setup_window_info().unwrap();
 
         let result = self.create_renderer();
         if let Some(_) = self.ok_or_print_err(result) {
             println!("Succesfully created a renderer");
+
+            let result = self.setup_swapchain();
+            if let Some(_) = self.ok_or_print_err(result) {
+                window.set_visible(true);
+            }
         }
     }
 
@@ -156,7 +165,7 @@ impl ApplicationHandler for App {
         event: WindowEvent,
     ) {
         let renderer = self.try_renderer().unwrap();
-        let window = self.try_window().unwrap();
+        let window = unsafe { self.try_window().unwrap_unchecked() };
 
         match event {
             WindowEvent::CloseRequested => {
@@ -171,7 +180,8 @@ impl ApplicationHandler for App {
                 let result = renderer.write().unwrap().mut_ctx().render();
                 if let Err(err) = result {
                     if let Some(RenderError::SwapchainOutOfDate) = err.downcast_ref() {
-                        self.ok_or_print_err(renderer.write().unwrap().mut_ctx().recreate_swapchain(window));
+                        self.ok_or_print_err(renderer.write().unwrap().mut_ctx().recreate_swapchain(window.clone()));
+                        window.request_redraw();
                     }
                     else {
                         self.print_err(err);

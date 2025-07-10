@@ -1,7 +1,10 @@
 pub mod error;
 pub mod shaders;
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::iter;
 use winit::window::Window;
 use winit::raw_window_handle::RawWindowHandle;
 use vulkano::format::{ClearValue, Format};
@@ -31,29 +34,62 @@ use shaders::SimpleShader;
 
 pub struct FramesInFlight<T: GpuFuture> {
     futures: Vec<Arc<T>>,
-    frame_index: usize
+    max_frames_count: usize,
+    index: usize,
+    previous_index: usize
 }
 
 impl<T: GpuFuture> FramesInFlight<T> {
-    pub fn new(frames_count: Option<usize>) -> Self {
+    pub fn new(max_frames_count: usize) -> Self {
         Self {
-            futures: match frames_count {
-                Some(len) => Vec::with_capacity(len),
-                None => vec![]
-            },
-            frame_index: 0
+            futures: Vec::with_capacity(max_frames_count),
+            index: 0,
+            previous_index: 0,
+            max_frames_count
         }
     }
-}
 
-impl<T: GpuFuture> Iterator for FramesInFlight<T> {
-    type Item = Arc<T>;
+    fn cycled_index(&self, index: usize) -> usize {
+        index % self.max_frames_count
+    }
 
-    fn next(&mut self) -> Option<Self::Item> {
-        self.frame_index = (self.frame_index + 1) % self.futures.len();
-        self.futures.get(self.frame_index).map(|f| f.clone())
+    pub fn set_index(&mut self, index: usize) {
+        self.index = self.cycled_index(index);
+    }
+    pub fn set_previous_index(&mut self, index: usize) {
+        self.previous_index = self.cycled_index(index);
+    }
+
+    pub fn get(&self, index: usize) -> Option<Arc<T>> {
+        self.futures.get(index).map(|f| f.clone())
+    }
+
+    pub fn set_index_and_get(&mut self, index: usize) -> Option<Arc<T>> {
+        self.set_index(index);
+        self.get(index)
+    }
+
+    pub fn insert(&mut self, index: usize, future: Arc<T>) {
+        self.futures.insert(index, future);
+    }
+
+    pub fn get_previous(&self) -> Option<Arc<T>> {
+        if self.index == self.previous_index {
+            return None;
+        }
+
+        self.get(self.previous_index)
     }
 }
+
+// impl<T: GpuFuture> Iterator for FramesInFlight<T> {
+//     type Item = Arc<T>;
+
+//     fn next(&mut self) -> Option<Self::Item> {
+//         self.set_index(self.index + 1);
+//         self.futures.get(self.index).map(|f| f.clone())
+//     }
+// }
 
 pub struct QueueFamilyIndices {
     graphics: u32,
@@ -80,7 +116,7 @@ type RenderPresentFuture = FenceSignalFuture<
     PresentFuture<
         CommandBufferExecFuture<
             JoinFuture<
-                NowFuture,
+                Box<dyn GpuFuture>,
                 SwapchainAcquireFuture
             >
         >
@@ -101,7 +137,7 @@ pub struct RenderContext {
     swapchain_image_views: Option<Vec<Arc<ImageView>>>,
     swapchain_framebuffers: Option<Vec<Arc<Framebuffer>>>,
     swapchain_command_buffers: Option<Vec<Arc<PrimaryAutoCommandBuffer>>>,
-    frames_in_flight: Option<FramesInFlight<RenderPresentFuture>>,
+    frames_in_flight: Option<Rc<RefCell<FramesInFlight<RenderPresentFuture>>>>,
     render_process: Option<Arc<RenderProcess>>,
     // command_pool: Option<Arc<CommandPool>>,
     command_buffer_allocator: Option<Arc<StandardCommandBufferAllocator>>,
@@ -179,6 +215,9 @@ impl RenderContext {
     pub fn try_queue(&self) -> anyhow::Result<Arc<Queue>> {
         Ok(self.queue.as_ref().ok_or(RenderError::UnavailableQueue)?.clone())
     }
+    pub fn try_frames_in_flight(&self) -> anyhow::Result<Rc<RefCell<FramesInFlight<RenderPresentFuture>>>> {
+        Ok(self.frames_in_flight.as_ref().ok_or(RenderError::FramesInFlightHasNotBeenCreated)?.clone())
+    }
     fn try_render_process(&self) -> anyhow::Result<Arc<RenderProcess>> {
         Ok(self.render_process.as_ref().ok_or(RenderError::RenderProcessNotFound)?.clone())
     }
@@ -206,8 +245,8 @@ impl RenderContext {
         device_extensions: DeviceExtensions,
         device_features: DeviceFeatures
     ) -> anyhow::Result<()> {
-        if let Some(window) = window.clone() {
-            self.create_surface(window)?;
+        if let Some(window) = window.as_ref() {
+            self.create_surface_unchecked(window.clone())?;
         }
 
         let (
@@ -218,7 +257,7 @@ impl RenderContext {
                 p.supported_features().contains(&device_features))
             .filter_map(|p| p.queue_family_properties().iter().enumerate()
                 .position(|(i, q)| q.queue_flags.contains(QueueFlags::GRAPHICS) &&
-                    (window.is_none() || self.try_surface().is_ok_and(|s| p.surface_support(i as u32, &s).is_ok_and(|b| b))))
+                    (window.is_none() || self.try_surface().is_ok_and(|s| p.surface_support(i as u32, &s).unwrap_or_default())))
                 .map(|q| (p, q as u32))
             ).min_by_key(|(p, _)| match p.properties().device_type {
                 PhysicalDeviceType::DiscreteGpu => 0,
@@ -239,6 +278,15 @@ impl RenderContext {
             self.inst(),
             window
         )?)
+    }
+
+    fn create_surface_unchecked(&mut self, window: Arc<Window>) -> anyhow::Result<()> {
+        self.surface = Some(Surface::from_window(
+            self.inst(),
+            window
+        )?);
+
+        Ok(())
     }
 
     pub fn set_surface(&mut self, surface: Arc<Surface>) -> anyhow::Result<()> {
@@ -339,9 +387,11 @@ impl RenderContext {
     }
 
     pub fn recreate_swapchain(&mut self, window: Arc<Window>) -> anyhow::Result<()> {
+        let size = window.inner_size();
+
         let old_swapchain = self.try_swapchain()?;
         let (swapchain, images) = match old_swapchain.recreate(SwapchainCreateInfo {
-            image_extent: window.inner_size().into(),
+            image_extent: size.into(),
             ..old_swapchain.create_info()
         }) {
             Ok(s) => s,
@@ -362,7 +412,10 @@ impl RenderContext {
             self.create_framebuffers_for_swapchain_images()?;
         }
         if self.try_swapchain_command_buffers().is_ok() {
-            self.create_framebuffers_for_swapchain_images()?;
+            self.create_command_buffers_for_swapchain_framebuffers()?;
+        }
+        if self.try_render_process().is_ok() {
+            self.create_render_process_to_swapchain_images(size.width as u16, size.height as u16)?;
         }
 
         Ok(())
@@ -487,14 +540,14 @@ impl RenderContext {
         )?)
     }
 
-    pub fn create_command_buffers_for_swapchain_framebuffers(&mut self, clear_values: Vec<Option<ClearValue>>) -> anyhow::Result<()> {
+    pub fn create_command_buffers_for_swapchain_framebuffers(&mut self/*, clear_values: Vec<Option<ClearValue>>*/) -> anyhow::Result<()> {
         self.swapchain_command_buffers = {
             let mut command_buffers = vec![];
             for f in self.try_swapchain_framebuffers()? {
                 let mut builder = self.create_auto_command_buffer_builder(CommandBufferUsage::MultipleSubmit)?;
 
                 let render_pass_begin_info = RenderPassBeginInfo {
-                    clear_values: clear_values.clone(),
+                    clear_values: vec![Some([0.1, 0.1, 0.1, 1.0].into())],
                     ..RenderPassBeginInfo::framebuffer(f)
                 };
                 // println!("{:?}", render_pass_begin_info);
@@ -522,6 +575,14 @@ impl RenderContext {
         Ok(())
     }
 
+    pub fn create_frames_in_flight_for_swapchain(&mut self) -> anyhow::Result<()> {
+        self.frames_in_flight = Some(Rc::new(RefCell::new(
+            FramesInFlight::new(self.try_swapchain()?.image_count() as usize)
+        )));
+
+        Ok(())
+    }
+
     pub fn render(&mut self) -> anyhow::Result<()> {
         let (image_index, suboptimal, acquire_future) =
             match swapchain::acquire_next_image(self.try_swapchain()?, None) {
@@ -534,7 +595,33 @@ impl RenderContext {
             return Err(RenderError::SwapchainOutOfDate.into());
         }
 
-        let future = sync::now(self.try_device()?)
+        let device = self.try_device()?;
+        let frames_in_flight = self.try_frames_in_flight()?;
+
+        // println!("Acquired image index: {}", image_index);
+        if let Some(future) = frames_in_flight.borrow_mut().set_index_and_get(image_index as usize) {
+            // println!("Waiting future index: {}", image_index);
+            future.wait(None)?;
+        }
+
+        // println!("Previous future index: {}", frames_in_flight.borrow().previous_index);
+        let previous_future = match frames_in_flight.borrow().get_previous() {
+            Some(f) => {
+                // f.wait(None)?;
+
+                f.boxed()
+            },
+            None => {
+                let mut now = sync::now(device);
+                now.cleanup_finished();
+
+                // println!("New future created");
+                
+                now.boxed()
+            }
+        };
+
+        let future = previous_future
             .join(acquire_future)
             .then_execute(
                 self.try_queue()?,
@@ -546,9 +633,8 @@ impl RenderContext {
             )
             .then_signal_fence_and_flush()?;
 
-        future.wait(None)?;
-        
-        // self.try_swapchain()?.wait_for_present(std::num::NonZeroU64::new(1).unwrap(), None)?;
+        frames_in_flight.borrow_mut().insert(image_index as usize, Arc::new(future));
+        frames_in_flight.borrow_mut().set_previous_index(image_index as usize);
 
         Ok(())
     }
