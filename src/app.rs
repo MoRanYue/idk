@@ -12,6 +12,7 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes, WindowId};
 use winit::event::WindowEvent;
 use error::AppError;
+use crate::render::vertex::SimpleVertex;
 use crate::render::Renderer;
 use crate::render::error::RenderError;
 #[cfg(windows)]
@@ -84,7 +85,16 @@ impl App {
 
         ctx.create_framebuffers_for_swapchain_images()?;
 
+        ctx.create_memory_allocator()?;
+
         ctx.create_command_buffer_allocator()?;
+
+        ctx.create_vertex_buffers_and_copy(vec![
+            SimpleVertex::from([0.0, -0.5]),
+            SimpleVertex::from([0.5, 0.5]),
+            SimpleVertex::from([-0.5, 0.5])
+        ])?;
+
         ctx.create_command_buffers_for_swapchain_framebuffers()?;
 
         ctx.create_frames_in_flight_for_swapchain()?;
@@ -172,11 +182,20 @@ impl ApplicationHandler for App {
                 println!("User issued a closing request");
                 event_loop.exit();
             },
-            WindowEvent::Resized(_) => {
+            WindowEvent::Resized(size) => {
+                if size.width == 0 || size.height == 0 {
+                    return;
+                }
+
                 let result = renderer.write().unwrap().mut_ctx().recreate_swapchain(window);
                 self.ok_or_print_err(result);
             },
             WindowEvent::RedrawRequested => {
+                if window.is_minimized().is_some_and(|b| b) {
+                    window.request_redraw();
+                    return;
+                }
+
                 let result = renderer.write().unwrap().mut_ctx().render();
                 if let Err(err) = result {
                     if let Some(RenderError::SwapchainOutOfDate) = err.downcast_ref() {

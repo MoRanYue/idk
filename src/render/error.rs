@@ -26,6 +26,8 @@ pub enum RenderError {
     SubpassIdOutOfBound { id: u32 },
     #[error("A render process does not exist")]
     RenderProcessNotFound,
+    #[error("A memory allocator has not been created")]
+    MemoryAllocatorHasNotBeenCreated,
     #[error("A command allocator has not been created")]
     CommandAllocatorHasNotBeenCreated,
     #[error("The surface is unsupported")]
@@ -33,5 +35,7 @@ pub enum RenderError {
     #[error("Frame index `{index}` is out of bound")]
     FrameIndexOutOfBound { index: usize },
     #[error("Frames in flight has not been created")]
-    FramesInFlightHasNotBeenCreated
+    FramesInFlightHasNotBeenCreated,
+    #[error("The vertex buffer is not found")]
+    VertexBufferNotFound
 }

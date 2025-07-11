@@ -1,17 +1,20 @@
 pub mod error;
 pub mod shaders;
+pub mod vertex;
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::iter;
+use vulkano::buffer::{Buffer, BufferCreateInfo, BufferUsage, Subbuffer};
+use vulkano::memory::allocator::{AllocationCreateInfo, MemoryTypeFilter, StandardMemoryAllocator};
 use winit::window::Window;
 use winit::raw_window_handle::RawWindowHandle;
 use vulkano::format::{ClearValue, Format};
 use vulkano::render_pass::{Framebuffer, FramebufferCreateInfo, RenderPass};
 use vulkano::pipeline::graphics::viewport::{Scissor, Viewport, ViewportState};
 use vulkano::pipeline::graphics::input_assembly::{InputAssemblyState, PrimitiveTopology};
-use vulkano::pipeline::graphics::vertex_input::VertexInputState;
+use vulkano::pipeline::graphics::vertex_input::{Vertex, VertexDefinition, VertexInputState};
 use vulkano::pipeline::graphics::multisample::MultisampleState;
 use vulkano::pipeline::graphics::rasterization::{CullMode, FrontFace, PolygonMode, RasterizationState};
 use vulkano::pipeline::graphics::color_blend::{ColorBlendAttachmentState, ColorBlendState};
@@ -26,11 +29,12 @@ use vulkano::instance::{Instance, InstanceCreateFlags, InstanceCreateInfo, Insta
 use vulkano::device::physical::{PhysicalDevice, PhysicalDeviceType};
 use vulkano::device::{Device, DeviceCreateInfo, DeviceExtensions, DeviceFeatures, Queue, QueueCreateInfo, QueueFlags};
 use vulkano::command_buffer::allocator::{StandardCommandBufferAllocator, StandardCommandBufferAllocatorCreateInfo};
-use vulkano::command_buffer::{AutoCommandBufferBuilder, CommandBufferExecFuture, CommandBufferUsage, PrimaryAutoCommandBuffer, RenderPassBeginInfo, SubpassBeginInfo, SubpassContents};
+use vulkano::command_buffer::{AutoCommandBufferBuilder, CommandBufferExecFuture, CommandBufferUsage, CopyBufferInfo, PrimaryAutoCommandBuffer, RenderPassBeginInfo, SubpassBeginInfo, SubpassContents};
 use vulkano::sync::future::{FenceSignalFuture, JoinFuture, NowFuture};
 use vulkano::sync::{self, GpuFuture};
 use error::RenderError;
 use shaders::SimpleShader;
+use vertex::SimpleVertex;
 
 pub struct FramesInFlight<T: GpuFuture> {
     futures: Vec<Arc<T>>,
@@ -70,8 +74,8 @@ impl<T: GpuFuture> FramesInFlight<T> {
     }
 
     pub fn set(&mut self, index: usize, future: Arc<T>) {
-        if self.futures.get(index).is_some() {
-            self.futures[index] = future;
+        if let Some(f) = self.futures.get_mut(index) {
+            *f = future;
         }
         else {
             self.futures.insert(index, future);
@@ -145,7 +149,10 @@ pub struct RenderContext {
     frames_in_flight: Option<Rc<RefCell<FramesInFlight<RenderPresentFuture>>>>,
     render_process: Option<Arc<RenderProcess>>,
     // command_pool: Option<Arc<CommandPool>>,
+    memory_allocator: Option<Arc<StandardMemoryAllocator>>,
     command_buffer_allocator: Option<Arc<StandardCommandBufferAllocator>>,
+    host_vertex_buffer: Option<Subbuffer<[SimpleVertex]>>,
+    device_vertex_buffer: Option<Subbuffer<[SimpleVertex]>>
 }
 
 impl RenderContext {
@@ -182,8 +189,11 @@ impl RenderContext {
             swapchain_command_buffers: None,
             frames_in_flight: None,
             render_process: None,
+            memory_allocator: None,
             // command_pool: None
             command_buffer_allocator: None,
+            host_vertex_buffer: None,
+            device_vertex_buffer: None
         })
     }
 
@@ -229,8 +239,23 @@ impl RenderContext {
     // fn try_command_pool(&self) -> anyhow::Result<Arc<CommandPool>> {
     //     Ok(self.command_pool.as_ref().ok_or(RenderError::CommandPoolHasNotBeenCreated)?.clone())
     // }
+    fn try_memory_allocator(&self) -> anyhow::Result<Arc<StandardMemoryAllocator>> {
+        Ok(self.memory_allocator.as_ref().ok_or(RenderError::MemoryAllocatorHasNotBeenCreated)?.clone())
+    }
     fn try_command_buffer_allocator(&self) -> anyhow::Result<Arc<StandardCommandBufferAllocator>> {
         Ok(self.command_buffer_allocator.as_ref().ok_or(RenderError::CommandAllocatorHasNotBeenCreated)?.clone())
+    }
+    fn take_host_vertex_buffer(&mut self) -> anyhow::Result<Subbuffer<[SimpleVertex]>> {
+        Ok(self.host_vertex_buffer.take().ok_or(RenderError::VertexBufferNotFound)?)
+    }
+    fn take_device_vertex_buffer(&mut self) -> anyhow::Result<Subbuffer<[SimpleVertex]>> {
+        Ok(self.device_vertex_buffer.take().ok_or(RenderError::VertexBufferNotFound)?)
+    }
+    fn clone_host_vertex_buffer(&mut self) -> anyhow::Result<Subbuffer<[SimpleVertex]>> {
+        Ok(self.host_vertex_buffer.clone().ok_or(RenderError::VertexBufferNotFound)?)
+    }
+    fn clone_device_vertex_buffer(&mut self) -> anyhow::Result<Subbuffer<[SimpleVertex]>> {
+        Ok(self.device_vertex_buffer.clone().ok_or(RenderError::VertexBufferNotFound)?)
     }
 
     pub fn print_all_extensions_name(&self) -> anyhow::Result<()> {
@@ -545,7 +570,7 @@ impl RenderContext {
         )?)
     }
 
-    pub fn create_command_buffers_for_swapchain_framebuffers(&mut self/*, clear_values: Vec<Option<ClearValue>>*/) -> anyhow::Result<()> {
+    pub fn create_command_buffers_for_swapchain_framebuffers(&mut self) -> anyhow::Result<()> {
         self.swapchain_command_buffers = {
             let mut command_buffers = vec![];
             for f in self.try_swapchain_framebuffers()? {
@@ -556,6 +581,9 @@ impl RenderContext {
                     ..RenderPassBeginInfo::framebuffer(f)
                 };
                 // println!("{:?}", render_pass_begin_info);
+
+                let vertex_buffer = self.clone_device_vertex_buffer()?;
+                
                 unsafe {
                     builder
                         .begin_render_pass(
@@ -566,8 +594,8 @@ impl RenderContext {
                             }
                         )?
                         .bind_pipeline_graphics(self.try_render_process()?.pipeline())?
-                        // .bind_vertex_buffers(0, vertex_buffer)?
-                        .draw(/* vertex_buffer.len() as u32 */3, 1, 0, 0)?
+                        .bind_vertex_buffers(0, vertex_buffer.clone())?
+                        .draw(vertex_buffer.len() as u32, 1, 0, 0)?
                         .end_render_pass(Default::default())?;
                 }
 
@@ -584,6 +612,63 @@ impl RenderContext {
         self.frames_in_flight = Some(Rc::new(RefCell::new(
             FramesInFlight::new(self.try_swapchain()?.image_count() as usize)
         )));
+
+        Ok(())
+    }
+
+    pub fn create_memory_allocator(&mut self) -> anyhow::Result<()> {
+        self.memory_allocator = Some(Arc::new(StandardMemoryAllocator::new_default(
+            self.try_device()?
+        )));
+
+        Ok(())
+    }
+
+    pub fn create_vertex_buffers_and_copy(&mut self, vertices: Vec<SimpleVertex>) -> anyhow::Result<()> {
+        let len = vertices.len();
+
+        self.host_vertex_buffer = Some(Buffer::from_iter(
+            self.try_memory_allocator()?,
+            BufferCreateInfo {
+                usage: BufferUsage::TRANSFER_SRC,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_HOST | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                ..Default::default()
+            },
+            vertices
+        )?);
+
+        self.device_vertex_buffer = Some(Buffer::new_slice(
+            self.try_memory_allocator()?,
+            BufferCreateInfo {
+                usage: BufferUsage::TRANSFER_DST | BufferUsage::VERTEX_BUFFER,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+                ..Default::default()
+            },
+            len as u64
+        )?);
+
+        let mut builder = self.create_auto_command_buffer_builder(CommandBufferUsage::OneTimeSubmit)?;
+
+        builder.copy_buffer(CopyBufferInfo::buffers(
+            self.clone_host_vertex_buffer().unwrap(),
+            self.clone_device_vertex_buffer().unwrap()
+        ))?;
+
+        let command_buffer = builder.build()?;
+
+        let future = sync::now(self.try_device()?)
+            .then_execute(self.try_queue()?, command_buffer)?
+            .then_signal_fence_and_flush()?;
+
+        future.wait(None)?;
+
+        self.take_host_vertex_buffer().unwrap();
 
         Ok(())
     }
@@ -656,9 +741,15 @@ impl RenderProcess {
     fn new<T: Into<f32> + Into<u32> + Copy>(device: Arc<Device>, width: T, height: T, format: Format) -> anyhow::Result<Self> {
         let shader = SimpleShader::load(device.clone())?;
 
+        let vs = shader.vs_entry_point()?;
+        let fs = shader.fs_entry_point()?;
+
+        let vertex_input_state = SimpleVertex::per_vertex().definition(&vs)?;
+        // println!("{:?}", vertex_input_state);
+
         let stages = [
-            PipelineShaderStageCreateInfo::new(shader.vs_entry_point()?),
-            PipelineShaderStageCreateInfo::new(shader.fs_entry_point()?)
+            PipelineShaderStageCreateInfo::new(vs),
+            PipelineShaderStageCreateInfo::new(fs)
         ].into_iter().collect();
 
         let layout_create_info = PipelineDescriptorSetLayoutCreateInfo::from_stages(&stages)
@@ -699,7 +790,7 @@ impl RenderProcess {
                     topology: PrimitiveTopology::TriangleList,
                     ..Default::default()
                 }),
-                vertex_input_state: Some(VertexInputState::new()),
+                vertex_input_state: Some(vertex_input_state),
                 rasterization_state: Some(RasterizationState {
                     cull_mode: CullMode::Back,
                     front_face: FrontFace::Clockwise,
