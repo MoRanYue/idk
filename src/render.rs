@@ -69,8 +69,13 @@ impl<T: GpuFuture> FramesInFlight<T> {
         self.get(index)
     }
 
-    pub fn insert(&mut self, index: usize, future: Arc<T>) {
-        self.futures.insert(index, future);
+    pub fn set(&mut self, index: usize, future: Arc<T>) {
+        if self.futures.get(index).is_some() {
+            self.futures[index] = future;
+        }
+        else {
+            self.futures.insert(index, future);
+        }
     }
 
     pub fn get_previous(&self) -> Option<Arc<T>> {
@@ -590,7 +595,7 @@ impl RenderContext {
                 Err(Validated::Error(VulkanError::OutOfDate)) => return Err(RenderError::SwapchainOutOfDate.into()),
                 Err(err) => return Err(err.into())
             };
-            
+
         if suboptimal {
             return Err(RenderError::SwapchainOutOfDate.into());
         }
@@ -633,7 +638,7 @@ impl RenderContext {
             )
             .then_signal_fence_and_flush()?;
 
-        frames_in_flight.borrow_mut().insert(image_index as usize, Arc::new(future));
+        frames_in_flight.borrow_mut().set(image_index as usize, Arc::new(future));
         frames_in_flight.borrow_mut().set_previous_index(image_index as usize);
 
         Ok(())
