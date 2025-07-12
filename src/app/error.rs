@@ -2,12 +2,10 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum AppError {
-    #[error("The window has not been created")]
-    WindowHasNotBeenCreated,
-    #[error("The renderer has not been created")]
-    RendererHasNotBeenCreated,
+    #[error("{0} has not been created yet")]
+    NotCreated(&'static str),
     #[error("There is something else using this reference")]
     ReferenceIsUsingByOthers,
-    #[error("Unknown")]
-    Unknown
+    #[error(transparent)]
+    Other(#[from] anyhow::Error)
 }

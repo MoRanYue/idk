@@ -3,6 +3,7 @@ pub mod error;
 use std::sync::{Arc, RwLock};
 use std::iter;
 use std::fmt::{Display, Debug};
+use anyhow::anyhow;
 use vulkano::device::{DeviceExtensions, DeviceFeatures};
 use vulkano::instance::InstanceExtensions;
 use winit::application::ApplicationHandler;
@@ -26,10 +27,10 @@ pub struct App {
 
 impl App {
     pub fn try_window(&self) -> anyhow::Result<Arc<Window>> {
-        Ok(self.window.as_ref().ok_or(AppError::WindowHasNotBeenCreated)?.clone())
+        self.window.clone().ok_or(anyhow!(AppError::NotCreated("Window")))
     }
     pub fn try_renderer(&self) -> anyhow::Result<Arc<RwLock<Renderer>>> {
-        Ok(self.renderer.as_ref().ok_or(AppError::RendererHasNotBeenCreated)?.clone())
+        self.renderer.clone().ok_or(anyhow!(AppError::NotCreated("Renderer")))
     }
 
     fn setup_window_info(&mut self) -> anyhow::Result<()> {

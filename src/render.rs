@@ -6,7 +6,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::iter;
+use anyhow::anyhow;
 use vulkano::buffer::{Buffer, BufferCreateInfo, BufferUsage, Subbuffer};
+use vulkano::descriptor_set::allocator::StandardDescriptorSetAllocator;
 use vulkano::memory::allocator::{AllocationCreateInfo, MemoryTypeFilter, StandardMemoryAllocator};
 use winit::window::Window;
 use winit::raw_window_handle::RawWindowHandle;
@@ -151,6 +153,7 @@ pub struct RenderContext {
     // command_pool: Option<Arc<CommandPool>>,
     memory_allocator: Option<Arc<StandardMemoryAllocator>>,
     command_buffer_allocator: Option<Arc<StandardCommandBufferAllocator>>,
+    descriptor_set_allocator: Option<Arc<StandardDescriptorSetAllocator>>,
     host_vertex_buffer: Option<Subbuffer<[SimpleVertex]>>,
     device_vertex_buffer: Option<Subbuffer<[SimpleVertex]>>
 }
@@ -192,6 +195,7 @@ impl RenderContext {
             memory_allocator: None,
             // command_pool: None
             command_buffer_allocator: None,
+            descriptor_set_allocator: None,
             host_vertex_buffer: None,
             device_vertex_buffer: None
         })
@@ -201,61 +205,58 @@ impl RenderContext {
         self.inst.clone()
     }
     pub fn try_physical_device(&self) -> anyhow::Result<Arc<PhysicalDevice>> {
-        Ok(self.physical_device.as_ref().ok_or(RenderError::UnavailablePhysicalDevice)?.clone())
+        self.physical_device.clone().ok_or(anyhow!(RenderError::NotCreated("PhysicalDevice")))
     }
     pub fn try_device(&self) -> anyhow::Result<Arc<Device>> {
-        Ok(self.device.as_ref().ok_or(RenderError::DeviceNotFound)?.clone())
+        self.device.clone().ok_or(anyhow!(RenderError::NotCreated("Device (logical)")))
     }
     pub fn try_queue_family_indices(&self) -> anyhow::Result<&QueueFamilyIndices> {
-        Ok(self.queue_family_indices.as_ref().ok_or(RenderError::UnavailablePhysicalDevice)?)
+        self.queue_family_indices.as_ref().ok_or(anyhow!(RenderError::NotCreated("PhysicalDevice")))
     }
     pub fn try_surface(&self) -> anyhow::Result<Arc<Surface>> {
-        Ok(self.surface.as_ref().ok_or(RenderError::UnavailableSurface)?.clone())
+        self.surface.clone().ok_or(anyhow!(RenderError::NotCreated("Surface")))
     }
     pub fn try_swapchain(&self) -> anyhow::Result<Arc<Swapchain>> {
-        Ok(self.swapchain.as_ref().ok_or(RenderError::SwapchainNotFound)?.clone())
+        self.swapchain.clone().ok_or(anyhow!(RenderError::NotCreated("Swapchain")))
     }
     pub fn try_swapchain_images(&self) -> anyhow::Result<Vec<Arc<Image>>> {
-        Ok(self.swapchain_images.as_ref().ok_or(RenderError::SwapchainNotFound)?.clone())
+        self.swapchain_images.clone().ok_or(anyhow!(RenderError::NotCreated("Vec<Image> (creating by Swapchain)")))
     }
     pub fn try_swapchain_image_views(&self) -> anyhow::Result<Vec<Arc<ImageView>>> {
-        Ok(self.swapchain_image_views.as_ref().ok_or(RenderError::SwapchainImageViewsHaveNotBeenCreated)?.clone())
+        self.swapchain_image_views.clone().ok_or(anyhow!(RenderError::NotCreated("Vec<ImageView> (creating from Vec<Image> creating by Swapchain)")))
     }
     pub fn try_swapchain_framebuffers(&self) -> anyhow::Result<Vec<Arc<Framebuffer>>> {
-        Ok(self.swapchain_framebuffers.as_ref().ok_or(RenderError::SwapchainFramebuffersHaveNotBeenCreated)?.clone())
+        self.swapchain_framebuffers.clone().ok_or(anyhow!(RenderError::NotCreated("Vec<Framebuffer> (creating from Vec<Image> creating by Swapchain)")))
     }
     fn try_swapchain_command_buffers(&self) -> anyhow::Result<Vec<Arc<PrimaryAutoCommandBuffer>>> {
-        Ok(self.swapchain_command_buffers.as_ref().ok_or(RenderError::SwapchainCommandBuffersHaveNotBeenCreated)?.clone())
+        self.swapchain_command_buffers.clone().ok_or(anyhow!(RenderError::NotCreated("Vec<PrimaryAutoCommandBuffer> (creating from Vec<Framebuffer> creating from Vec<Image> creating by Swapchain)")))
     }
     pub fn try_queue(&self) -> anyhow::Result<Arc<Queue>> {
-        Ok(self.queue.as_ref().ok_or(RenderError::UnavailableQueue)?.clone())
+        self.queue.clone().ok_or(anyhow!(RenderError::NotCreated("Device (logical)")))
     }
     pub fn try_frames_in_flight(&self) -> anyhow::Result<Rc<RefCell<FramesInFlight<RenderPresentFuture>>>> {
-        Ok(self.frames_in_flight.as_ref().ok_or(RenderError::FramesInFlightHasNotBeenCreated)?.clone())
+        self.frames_in_flight.clone().ok_or(anyhow!(RenderError::NotCreated("FramesInFlight")))
     }
     fn try_render_process(&self) -> anyhow::Result<Arc<RenderProcess>> {
-        Ok(self.render_process.as_ref().ok_or(RenderError::RenderProcessNotFound)?.clone())
+        self.render_process.clone().ok_or(anyhow!(RenderError::NotCreated("RenderProcess")))
     }
-    // fn try_command_pool(&self) -> anyhow::Result<Arc<CommandPool>> {
-    //     Ok(self.command_pool.as_ref().ok_or(RenderError::CommandPoolHasNotBeenCreated)?.clone())
-    // }
     fn try_memory_allocator(&self) -> anyhow::Result<Arc<StandardMemoryAllocator>> {
-        Ok(self.memory_allocator.as_ref().ok_or(RenderError::MemoryAllocatorHasNotBeenCreated)?.clone())
+        self.memory_allocator.clone().ok_or(anyhow!(RenderError::NotCreated("StandardMemoryAllocator")))
     }
     fn try_command_buffer_allocator(&self) -> anyhow::Result<Arc<StandardCommandBufferAllocator>> {
-        Ok(self.command_buffer_allocator.as_ref().ok_or(RenderError::CommandAllocatorHasNotBeenCreated)?.clone())
+        self.command_buffer_allocator.clone().ok_or(anyhow!(RenderError::NotCreated("StandardCommandBufferAllocator")))
     }
     fn take_host_vertex_buffer(&mut self) -> anyhow::Result<Subbuffer<[SimpleVertex]>> {
-        Ok(self.host_vertex_buffer.take().ok_or(RenderError::VertexBufferNotFound)?)
+        self.host_vertex_buffer.take().ok_or(anyhow!(RenderError::NotCreated("Vertex buffer (host)")))
     }
     fn take_device_vertex_buffer(&mut self) -> anyhow::Result<Subbuffer<[SimpleVertex]>> {
-        Ok(self.device_vertex_buffer.take().ok_or(RenderError::VertexBufferNotFound)?)
+        self.device_vertex_buffer.take().ok_or(anyhow!(RenderError::NotCreated("Vertex buffer (device)")))
     }
     fn clone_host_vertex_buffer(&mut self) -> anyhow::Result<Subbuffer<[SimpleVertex]>> {
-        Ok(self.host_vertex_buffer.clone().ok_or(RenderError::VertexBufferNotFound)?)
+        self.host_vertex_buffer.clone().ok_or(anyhow!(RenderError::NotCreated("Vertex buffer (host)")))
     }
     fn clone_device_vertex_buffer(&mut self) -> anyhow::Result<Subbuffer<[SimpleVertex]>> {
-        Ok(self.device_vertex_buffer.clone().ok_or(RenderError::VertexBufferNotFound)?)
+        self.device_vertex_buffer.clone().ok_or(anyhow!(RenderError::NotCreated("Vertex buffer (device)")))
     }
 
     pub fn print_all_extensions_name(&self) -> anyhow::Result<()> {
@@ -295,7 +296,7 @@ impl RenderContext {
                 PhysicalDeviceType::VirtualGpu => 2,
                 PhysicalDeviceType::Cpu => 3,
                 _ => 4
-            }).ok_or(RenderError::UnavailablePhysicalDevice)?;
+            }).ok_or(RenderError::Unavailable("PhysicalDevice"))?;
 
         self.physical_device = Some(physical_device);
         self.queue_family_indices = Some(QueueFamilyIndices::new(graphics_queue_family_index));
@@ -381,7 +382,7 @@ impl RenderContext {
         )?;
 
         self.device = Some(device);
-        self.queue = Some(queues.next().ok_or(RenderError::UnavailableQueue)?);
+        self.queue = Some(queues.next().ok_or(RenderError::Unavailable("Queue"))?);
 
         Ok(())
     }
@@ -429,7 +430,7 @@ impl RenderContext {
                 self.create_surface(window.clone())?;
                 return self.recreate_swapchain(window);
             },
-            Err(err) => return Err(err.into())
+            Err(err) => return Err(anyhow!(err))
         };
 
         self.swapchain = Some(swapchain);
@@ -470,10 +471,10 @@ impl RenderContext {
         //     sampler_ycbcr_conversion: None
         // }
 
-        Ok(ImageView::new(
+        ImageView::new(
             image.clone(),
             ImageViewCreateInfo::from_image(image.as_ref())
-        )?)
+        ).map_err(|err| anyhow!(err))
     }
 
     pub fn create_image_views_for_swapchain_images(&mut self) -> anyhow::Result<()> {
@@ -507,7 +508,7 @@ impl RenderContext {
     }
 
     pub fn create_framebuffer(render_pass: Arc<RenderPass>, image_view: Arc<ImageView>) -> anyhow::Result<Arc<Framebuffer>> {
-        Ok(Framebuffer::new(
+        Framebuffer::new(
             render_pass,
             FramebufferCreateInfo {
                 attachments: vec![image_view],
@@ -515,7 +516,7 @@ impl RenderContext {
                 // layers: 1,
                 ..Default::default()
             }
-        )?)
+        ).map_err(|err| anyhow!(err))
     }
 
     pub fn create_framebuffers_for_swapchain_images(&mut self) -> anyhow::Result<()> {
@@ -563,11 +564,11 @@ impl RenderContext {
     }
 
     pub fn create_auto_command_buffer_builder(&self, usage: CommandBufferUsage) -> anyhow::Result<AutoCommandBufferBuilder<PrimaryAutoCommandBuffer>> {
-        Ok(AutoCommandBufferBuilder::primary(
+        AutoCommandBufferBuilder::primary(
             self.try_command_buffer_allocator()?,
             self.try_queue_family_indices()?.graphics(),
             usage
-        )?)
+        ).map_err(|err| anyhow!(err))
     }
 
     pub fn create_command_buffers_for_swapchain_framebuffers(&mut self) -> anyhow::Result<()> {

@@ -1,5 +1,5 @@
 use vulkano::buffer::BufferContents;
-use vulkano::pipeline::graphics::vertex_input::{Vertex, VertexDefinition};
+use vulkano::pipeline::graphics::vertex_input::Vertex;
 
 #[derive(BufferContents, Vertex)]
 #[repr(C)]
