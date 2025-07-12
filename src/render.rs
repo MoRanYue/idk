@@ -5,8 +5,11 @@ pub mod material;
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, RwLock};
 use std::iter;
+use std::thread::{self, JoinHandle, Thread};
+use std::time::Duration;
 use anyhow::anyhow;
 use winit::window::Window;
 use winit::raw_window_handle::RawWindowHandle;
@@ -931,7 +934,10 @@ impl RenderProcess {
 }
 
 pub struct Renderer {
-    ctx: RenderContext
+    ctx: RenderContext,
+    fps_thread: Option<JoinHandle<()>>,
+    fps: Arc<AtomicU32>,
+    frame_count: Arc<AtomicU32>
 }
 
 impl Renderer {
@@ -946,8 +952,32 @@ impl Renderer {
                     ..InstanceExtensions::empty()
                 }),
                 enabled_layers.unwrap_or(vec![])
-            )?
+            )?,
+            fps_thread: None,
+            fps: Arc::new(AtomicU32::new(0)),
+            frame_count: Arc::new(AtomicU32::new(0))
         })
+    }
+
+    pub fn start_fps_thread(&mut self) {
+        let fps = self.fps.clone();
+        let frame_count = self.frame_count.clone();
+
+        let func = move || loop {
+            let count = frame_count.swap(0, Ordering::Relaxed);
+            fps.store(count, Ordering::Relaxed);
+
+            thread::sleep(Duration::from_secs(1));
+        };
+        self.fps_thread = Some(thread::spawn(func));
+    }
+
+    pub fn fps(&self) -> u32 {
+        self.fps.load(Ordering::Relaxed)
+    }
+
+    pub fn inc_frame_count(&self) {
+        self.frame_count.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn mut_ctx(&mut self) -> &mut RenderContext {

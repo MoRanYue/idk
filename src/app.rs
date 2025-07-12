@@ -34,14 +34,6 @@ impl App {
         self.renderer.clone().ok_or(anyhow!(AppError::NotCreated("Renderer")))
     }
 
-    fn setup_window_info(&mut self) -> anyhow::Result<()> {
-        let window = self.try_window()?;
-        window.set_title("IdkVulkanApplication");
-        window.set_min_inner_size(Some(PhysicalSize::new(1, 1)));
-
-        Ok(())
-    }
-
     fn create_renderer(&mut self) -> anyhow::Result<()> {
         let window = self.try_window()?;
 
@@ -66,6 +58,8 @@ impl App {
         ctx.select_suitable_physical_device(Some(window), device_extensions, device_features)?;
         ctx.print_physical_device_info()?;
         ctx.create_device(device_extensions, device_features)?;
+
+        renderer.start_fps_thread();
 
         self.renderer = Some(Arc::new(RwLock::new(renderer)));
 
@@ -156,14 +150,15 @@ impl App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        self.window = Some(Arc::new(
-            event_loop.create_window(WindowAttributes::with_visible(Default::default(), false))
-                .expect("Failed to create a window"))
+        let window = Arc::new(
+            event_loop.create_window(
+                WindowAttributes::with_visible(Default::default(), false)
+                    .with_title("IdkVulkanApplication")
+                    .with_min_inner_size(PhysicalSize::new(1, 1))
+            )
+                .expect("Failed to create a window")
         );
-
-        let window = unsafe { self.try_window().unwrap_unchecked() };
-
-        self.setup_window_info().unwrap();
+        self.window = Some(window.clone());
 
         let result = self.create_renderer();
         if let Some(_) = self.ok_or_print_err(result) {
@@ -215,6 +210,9 @@ impl ApplicationHandler for App {
                     }
                 }
                 else {
+                    let mut renderer = renderer.read().unwrap();
+                    renderer.inc_frame_count();
+                    print!("\rFPS: {}                          ", renderer.fps());
                     window.request_redraw();
                 }
             },
