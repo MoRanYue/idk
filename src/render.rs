@@ -1,17 +1,19 @@
 pub mod error;
 pub mod shaders;
 pub mod vertex;
+pub mod material;
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::iter;
 use anyhow::anyhow;
-use vulkano::buffer::{Buffer, BufferCreateInfo, BufferUsage, Subbuffer};
-use vulkano::descriptor_set::allocator::StandardDescriptorSetAllocator;
-use vulkano::memory::allocator::{AllocationCreateInfo, MemoryTypeFilter, StandardMemoryAllocator};
 use winit::window::Window;
 use winit::raw_window_handle::RawWindowHandle;
+use vulkano::buffer::{Buffer, BufferCreateInfo, BufferUsage, Subbuffer};
+use vulkano::descriptor_set::allocator::{StandardDescriptorSetAllocator, StandardDescriptorSetAllocatorCreateInfo};
+use vulkano::descriptor_set::{DescriptorSet, WriteDescriptorSet};
+use vulkano::memory::allocator::{AllocationCreateInfo, MemoryTypeFilter, StandardMemoryAllocator};
 use vulkano::format::{ClearValue, Format};
 use vulkano::render_pass::{Framebuffer, FramebufferCreateInfo, RenderPass};
 use vulkano::pipeline::graphics::viewport::{Scissor, Viewport, ViewportState};
@@ -22,7 +24,7 @@ use vulkano::pipeline::graphics::rasterization::{CullMode, FrontFace, PolygonMod
 use vulkano::pipeline::graphics::color_blend::{ColorBlendAttachmentState, ColorBlendState};
 use vulkano::pipeline::graphics::GraphicsPipelineCreateInfo;
 use vulkano::pipeline::layout::PipelineDescriptorSetLayoutCreateInfo;
-use vulkano::pipeline::{GraphicsPipeline, PipelineLayout, PipelineShaderStageCreateInfo};
+use vulkano::pipeline::{GraphicsPipeline, Pipeline, PipelineBindPoint, PipelineLayout, PipelineShaderStageCreateInfo};
 use vulkano::image::view::{ImageView, ImageViewCreateInfo};
 use vulkano::image::{Image, ImageUsage, SampleCount};
 use vulkano::swapchain::{self, PresentFuture, Surface, Swapchain, SwapchainAcquireFuture, SwapchainCreateInfo, SwapchainPresentInfo};
@@ -37,6 +39,7 @@ use vulkano::sync::{self, GpuFuture};
 use error::RenderError;
 use shaders::SimpleShader;
 use vertex::SimpleVertex;
+use material::SimpleMaterial;
 
 pub struct FramesInFlight<T: GpuFuture> {
     futures: Vec<Arc<T>>,
@@ -154,8 +157,8 @@ pub struct RenderContext {
     memory_allocator: Option<Arc<StandardMemoryAllocator>>,
     command_buffer_allocator: Option<Arc<StandardCommandBufferAllocator>>,
     descriptor_set_allocator: Option<Arc<StandardDescriptorSetAllocator>>,
-    host_vertex_buffer: Option<Subbuffer<[SimpleVertex]>>,
-    device_vertex_buffer: Option<Subbuffer<[SimpleVertex]>>
+    device_vertex_buffer: Option<Subbuffer<[SimpleVertex]>>,
+    device_material_buffers: Option<Rc<Vec<Subbuffer<SimpleMaterial>>>>,
 }
 
 impl RenderContext {
@@ -196,8 +199,8 @@ impl RenderContext {
             // command_pool: None
             command_buffer_allocator: None,
             descriptor_set_allocator: None,
-            host_vertex_buffer: None,
-            device_vertex_buffer: None
+            device_vertex_buffer: None,
+            device_material_buffers: None
         })
     }
 
@@ -243,20 +246,21 @@ impl RenderContext {
     fn try_memory_allocator(&self) -> anyhow::Result<Arc<StandardMemoryAllocator>> {
         self.memory_allocator.clone().ok_or(anyhow!(RenderError::NotCreated("StandardMemoryAllocator")))
     }
+    fn try_descriptor_set_allocator(&self) -> anyhow::Result<Arc<StandardDescriptorSetAllocator>> {
+        self.descriptor_set_allocator.clone().ok_or(anyhow!(RenderError::NotCreated("StandardDescriptorSetAllocator")))
+    }
     fn try_command_buffer_allocator(&self) -> anyhow::Result<Arc<StandardCommandBufferAllocator>> {
         self.command_buffer_allocator.clone().ok_or(anyhow!(RenderError::NotCreated("StandardCommandBufferAllocator")))
-    }
-    fn take_host_vertex_buffer(&mut self) -> anyhow::Result<Subbuffer<[SimpleVertex]>> {
-        self.host_vertex_buffer.take().ok_or(anyhow!(RenderError::NotCreated("Vertex buffer (host)")))
     }
     fn take_device_vertex_buffer(&mut self) -> anyhow::Result<Subbuffer<[SimpleVertex]>> {
         self.device_vertex_buffer.take().ok_or(anyhow!(RenderError::NotCreated("Vertex buffer (device)")))
     }
-    fn clone_host_vertex_buffer(&mut self) -> anyhow::Result<Subbuffer<[SimpleVertex]>> {
-        self.host_vertex_buffer.clone().ok_or(anyhow!(RenderError::NotCreated("Vertex buffer (host)")))
-    }
     fn clone_device_vertex_buffer(&mut self) -> anyhow::Result<Subbuffer<[SimpleVertex]>> {
         self.device_vertex_buffer.clone().ok_or(anyhow!(RenderError::NotCreated("Vertex buffer (device)")))
+    }
+    fn clone_device_material_buffer(&self, index: usize) -> anyhow::Result<Subbuffer<SimpleMaterial>> {
+        self.device_material_buffers.clone().ok_or(anyhow!(RenderError::NotCreated("Material buffers (device)")))?
+            .get(index).cloned().ok_or(anyhow!(RenderError::Unavailable("Material buffer (device)")))
     }
 
     pub fn print_all_extensions_name(&self) -> anyhow::Result<()> {
@@ -574,7 +578,7 @@ impl RenderContext {
     pub fn create_command_buffers_for_swapchain_framebuffers(&mut self) -> anyhow::Result<()> {
         self.swapchain_command_buffers = {
             let mut command_buffers = vec![];
-            for f in self.try_swapchain_framebuffers()? {
+            for (i, f) in self.try_swapchain_framebuffers()?.into_iter().enumerate() {
                 let mut builder = self.create_auto_command_buffer_builder(CommandBufferUsage::MultipleSubmit)?;
 
                 let render_pass_begin_info = RenderPassBeginInfo {
@@ -584,6 +588,22 @@ impl RenderContext {
                 // println!("{:?}", render_pass_begin_info);
 
                 let vertex_buffer = self.clone_device_vertex_buffer()?;
+                let vertex_count = vertex_buffer.len();
+
+                let pipeline = self.try_render_process()?.pipeline();
+                let layout = pipeline.layout().clone();
+                
+                let descriptor_set_layout_index = 0;
+                let descriptor_set_layout = layout.set_layouts().get(descriptor_set_layout_index).unwrap().clone();
+                let descriptor_set = DescriptorSet::new(
+                    self.try_descriptor_set_allocator()?,
+                    descriptor_set_layout,
+                    [WriteDescriptorSet::buffer(
+                        0,
+                        self.clone_device_material_buffer(i)?
+                    )],
+                    []
+                )?;
                 
                 unsafe {
                     builder
@@ -594,9 +614,15 @@ impl RenderContext {
                                 ..Default::default()
                             }
                         )?
-                        .bind_pipeline_graphics(self.try_render_process()?.pipeline())?
+                        .bind_pipeline_graphics(pipeline.clone())?
                         .bind_vertex_buffers(0, vertex_buffer.clone())?
-                        .draw(vertex_buffer.len() as u32, 1, 0, 0)?
+                        .bind_descriptor_sets(
+                            PipelineBindPoint::Graphics,
+                            layout,
+                            descriptor_set_layout_index as u32,
+                            descriptor_set
+                        )?
+                        .draw(vertex_count.try_into()?, 1, 0, 0)?
                         .end_render_pass(Default::default())?;
                 }
 
@@ -625,10 +651,19 @@ impl RenderContext {
         Ok(())
     }
 
+    pub fn create_descriptor_set_allocator(&mut self) -> anyhow::Result<()> {
+        self.descriptor_set_allocator = Some(Arc::new(StandardDescriptorSetAllocator::new(
+            self.try_device()?,
+            StandardDescriptorSetAllocatorCreateInfo::default()
+        )));
+
+        Ok(())
+    }
+
     pub fn create_vertex_buffers_and_copy(&mut self, vertices: Vec<SimpleVertex>) -> anyhow::Result<()> {
         let len = vertices.len();
 
-        self.host_vertex_buffer = Some(Buffer::from_iter(
+        let host_vertex_buffer = Buffer::from_iter(
             self.try_memory_allocator()?,
             BufferCreateInfo {
                 usage: BufferUsage::TRANSFER_SRC,
@@ -639,9 +674,9 @@ impl RenderContext {
                 ..Default::default()
             },
             vertices
-        )?);
+        )?;
 
-        self.device_vertex_buffer = Some(Buffer::new_slice(
+        let device_vertex_buffer = Buffer::new_slice(
             self.try_memory_allocator()?,
             BufferCreateInfo {
                 usage: BufferUsage::TRANSFER_DST | BufferUsage::VERTEX_BUFFER,
@@ -652,13 +687,13 @@ impl RenderContext {
                 ..Default::default()
             },
             len as u64
-        )?);
+        )?;
 
         let mut builder = self.create_auto_command_buffer_builder(CommandBufferUsage::OneTimeSubmit)?;
 
         builder.copy_buffer(CopyBufferInfo::buffers(
-            self.clone_host_vertex_buffer().unwrap(),
-            self.clone_device_vertex_buffer().unwrap()
+            host_vertex_buffer,
+            device_vertex_buffer.clone()
         ))?;
 
         let command_buffer = builder.build()?;
@@ -669,7 +704,63 @@ impl RenderContext {
 
         future.wait(None)?;
 
-        self.take_host_vertex_buffer().unwrap();
+        self.device_vertex_buffer = Some(device_vertex_buffer);
+
+        Ok(())
+    }
+
+    pub fn create_material_buffers_and_copy(&mut self, materials: Vec<SimpleMaterial>) -> anyhow::Result<()> {
+        let mut futures = vec![];
+        let mut device_material_buffers = vec![];
+        for m in materials {
+            let host_material_buffer = Buffer::from_data(
+                self.try_memory_allocator()?,
+                BufferCreateInfo {
+                    usage: BufferUsage::TRANSFER_SRC,
+                    ..Default::default()
+                },
+                AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_HOST | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                    ..Default::default()
+                },
+                m
+            )?;
+
+            let device_material_buffer = Buffer::new_sized(
+                self.try_memory_allocator()?,
+                BufferCreateInfo {
+                    usage: BufferUsage::TRANSFER_DST | BufferUsage::UNIFORM_BUFFER,
+                    ..Default::default()
+                },
+                AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+                    ..Default::default()
+                }
+            )?;
+
+            let mut builder = self.create_auto_command_buffer_builder(CommandBufferUsage::OneTimeSubmit)?;
+
+            builder.copy_buffer(CopyBufferInfo::buffers(
+                host_material_buffer,
+                device_material_buffer.clone()
+            ))?;
+
+            let command_buffer = builder.build()?;
+
+            futures.push(
+                sync::now(self.try_device()?)
+                    .then_execute(self.try_queue()?, command_buffer)?
+                    .then_signal_fence_and_flush()?
+            );
+
+            device_material_buffers.push(device_material_buffer);
+        }
+
+        for f in futures {
+            f.wait(None)?;
+        }
+
+        self.device_material_buffers = Some(Rc::new(device_material_buffers));
 
         Ok(())
     }

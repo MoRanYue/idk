@@ -13,6 +13,7 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes, WindowId};
 use winit::event::WindowEvent;
 use error::AppError;
+use crate::render::material::SimpleMaterial;
 use crate::render::vertex::SimpleVertex;
 use crate::render::Renderer;
 use crate::render::error::RenderError;
@@ -80,7 +81,6 @@ impl App {
         ctx.create_image_views_for_swapchain_images()?;
 
         let window = self.try_window()?;
-        
         let size = window.inner_size();
         ctx.create_render_process_to_swapchain_images(size.width.try_into()?, size.height.try_into()?)?;
 
@@ -90,10 +90,17 @@ impl App {
 
         ctx.create_command_buffer_allocator()?;
 
+        ctx.create_descriptor_set_allocator()?;
+
         ctx.create_vertex_buffers_and_copy(vec![
             SimpleVertex::from([0.0, -0.5]),
             SimpleVertex::from([0.5, 0.5]),
             SimpleVertex::from([-0.5, 0.5])
+        ])?;
+        ctx.create_material_buffers_and_copy(vec![
+            SimpleMaterial::from([1.0, 1.0, 0.0]); 3
+            // SimpleMaterial::from([0.5, 0.5, 0.5]),
+            // SimpleMaterial::from([1.0, 1.0, 1.0])
         ])?;
 
         ctx.create_command_buffers_for_swapchain_framebuffers()?;
