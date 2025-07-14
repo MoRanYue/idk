@@ -1,7 +1,8 @@
 use std::cell::RefCell;
+use std::f32::consts::{FRAC_PI_2, TAU};
 use std::fmt::{self, Debug, Display, Formatter};
 use nalgebra::{Point3, Scale3};
-use nalgebra_glm::{Mat4, Vec3};
+use nalgebra_glm::{Mat4, Vec2, Vec3};
 use vulkano::buffer::BufferContents;
 use vulkano::pipeline::graphics::vertex_input::Vertex;
 
@@ -73,15 +74,16 @@ impl Mvp {
     }
 }
 
+pub fn prim_mat_to_string<T: ToString, const R: usize, const C: usize>(mat: PrimTMat<T, R, C>) -> String {
+    let mat: PrimTMat<T, R, C> = mat.into();
+    mat.iter().map(|c| {
+        format!("[{}]\n",
+            c.iter().map(|n| format!(" {} ", n.to_string())).collect::<String>())
+    }).collect::<String>()
+}
+
 impl Display for Mvp {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let stringify = |mat: PrimMat4| {
-            mat.iter().map(|c| {
-                format!("[{}]\n",
-                    c.iter().map(|n| format!(" {} ", n.to_string())).collect::<String>())
-            }).collect::<String>()
-        };
-
         f.write_fmt(format_args!(r"Mvp
     model
 
@@ -92,7 +94,7 @@ impl Display for Mvp {
     projection
 
 {}
-", stringify(self.model), stringify(self.view), stringify(self.projection)))
+", prim_mat_to_string(self.model), prim_mat_to_string(self.view), prim_mat_to_string(self.projection)))
     }
 }
 
@@ -105,6 +107,23 @@ pub struct Transform {
     pub position: Position,
     pub rotation: Rotation,
     pub scale: Scale
+}
+
+impl Display for Transform {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_fmt(format_args!(r"Mvp
+    position
+{}
+    rotation
+{}
+    scale
+{}
+",
+            self.position.coords,
+            self.rotation,
+            self.scale
+        ))
+    }
 }
 
 impl Transform {
@@ -127,6 +146,15 @@ impl Transform {
     }
     pub fn model_mat(&self) -> Mat4 {
         self.translate_mat() * self.rotation_mat() * self.scale_mat()
+    }
+    pub fn forward_vec(&self) -> Vec3 {
+        self.rotation_mat().column(1).xyz()
+    }
+    pub fn up_vec(&self) -> Vec3 {
+        self.rotation_mat().column(2).xyz()
+    }
+    pub fn right_vec(&self) -> Vec3 {
+        self.rotation_mat().column(0).xyz()
     }
 }
 
@@ -163,19 +191,53 @@ impl PrimitiveActor {
         }
     }
 
-    pub fn square(transform: Transform, width: f32, name: Option<String>) -> Self {
+    pub fn cube(transform: Transform, size: Vec3, name: Option<String>) -> Self {
+        let size = size * 0.5;
         let vertices = vec![
-            SimpleVertex::from(Position::from_slice(&[-1.0, 1.0, 0.0]) * width),
-            SimpleVertex::from(Position::from_slice(&[1.0, 1.0, 0.0]) * width),
-            SimpleVertex::from(Position::from_slice(&[1.0, -1.0, 0.0]) * width),
-            SimpleVertex::from(Position::from_slice(&[-1.0, -1.0, 0.0]) * width)
+            SimpleVertex::from(Position::from_slice(&[-size.x, size.y, size.z])),
+            SimpleVertex::from(Position::from_slice(&[size.x, size.y, size.z])),
+            SimpleVertex::from(Position::from_slice(&[size.x, -size.y, size.z])),
+            SimpleVertex::from(Position::from_slice(&[-size.x, -size.y, size.z])),
+            SimpleVertex::from(Position::from_slice(&[-size.x, size.y, -size.z])),
+            SimpleVertex::from(Position::from_slice(&[size.x, size.y, -size.z])),
+            SimpleVertex::from(Position::from_slice(&[size.x, -size.y, -size.z])),
+            SimpleVertex::from(Position::from_slice(&[-size.x, -size.y, -size.z])),
         ];
         let indices = vec![
-            0, 1, 3,
-            1, 2, 3
+            0, 1, 2,
+            3, 0, 2,
+            4, 5, 6,
+            7, 4, 6,
+            0, 3, 7,
+            4, 0, 7,
+            1, 0, 4,
+            5, 1, 4,
+            2, 1, 5,
+            6, 2, 5,
+            3, 2, 6,
+            7, 3, 6
         ];
 
         Self::new(transform, vertices, indices, name)
+    }
+    pub fn rectangle(transform: Transform, size: Vec2, name: Option<String>) -> Self {
+        let size = size * 0.5;
+        let vertices = vec![
+            SimpleVertex::from(Position::from_slice(&[-size.x, size.y, 0.0])),
+            SimpleVertex::from(Position::from_slice(&[size.x, size.y, 0.0])),
+            SimpleVertex::from(Position::from_slice(&[size.x, -size.y, 0.0])),
+            SimpleVertex::from(Position::from_slice(&[-size.x, -size.y, 0.0]))
+        ];
+        let indices = vec![
+            0, 1, 2,
+            3, 0, 2
+        ];
+
+        Self::new(transform, vertices, indices, name)
+    }
+
+    pub fn square(transform: Transform, width: f32, name: Option<String>) -> Self {
+        Self::rectangle(transform, Vec2::from_element(width), name)
     }
 
     pub fn boxed(self) -> Box<dyn Actor> {
@@ -236,10 +298,10 @@ impl Camera {
 
     pub fn view_mat(&self) -> Mat4 {
         let transform = self.transform.borrow();
-        transform.rotation_mat().transpose() * transform.translate_mat()
+        (transform.translate_mat() * transform.rotation_mat()).try_inverse().unwrap()
     }
     pub fn projection_mat(&self) -> Mat4 {
-        match self.projection {
+        let mut projection = match self.projection {
             Projection::Orthographic => Mat4::new_orthographic(
                 0.0,
                 self.size[0],
@@ -254,7 +316,16 @@ impl Camera {
                 -1.0,
                 1.0
             )
-        }
+        };
+
+        projection[(1, 1)] *= -1.0;
+
+        projection * Mat4::new(
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, -1.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1.0
+        )
     }
 }
 

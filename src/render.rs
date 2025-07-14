@@ -43,14 +43,14 @@ use crate::app::error::AppError;
 use shaders::SimpleShader;
 use info::{SimpleMaterial, SimpleVertex, Mvp};
 
-pub struct FramesInFlight<T: GpuFuture> {
-    futures: Vec<Arc<T>>,
+pub struct FramesInFlight {
+    futures: Vec<Arc<FenceSignalFuture<Box<dyn GpuFuture>>>>,
     max_frames_count: usize,
     index: usize,
     previous_index: usize
 }
 
-impl<T: GpuFuture> FramesInFlight<T> {
+impl FramesInFlight {
     pub fn new(max_frames_count: usize) -> Self {
         Self {
             futures: Vec::with_capacity(max_frames_count),
@@ -71,16 +71,16 @@ impl<T: GpuFuture> FramesInFlight<T> {
         self.previous_index = self.cycled_index(index);
     }
 
-    pub fn get(&self, index: usize) -> Option<Arc<T>> {
+    pub fn get(&self, index: usize) -> Option<Arc<FenceSignalFuture<Box<dyn GpuFuture>>>> {
         self.futures.get(index).map(|f| f.clone())
     }
 
-    pub fn set_index_and_get(&mut self, index: usize) -> Option<Arc<T>> {
+    pub fn set_index_and_get(&mut self, index: usize) -> Option<Arc<FenceSignalFuture<Box<dyn GpuFuture>>>> {
         self.set_index(index);
         self.get(index)
     }
 
-    pub fn set(&mut self, index: usize, future: Arc<T>) {
+    pub fn set(&mut self, index: usize, future: Arc<FenceSignalFuture<Box<dyn GpuFuture>>>) {
         if let Some(f) = self.futures.get_mut(index) {
             *f = future;
         }
@@ -89,7 +89,7 @@ impl<T: GpuFuture> FramesInFlight<T> {
         }
     }
 
-    pub fn get_previous(&self) -> Option<Arc<T>> {
+    pub fn get_previous(&self) -> Option<Arc<FenceSignalFuture<Box<dyn GpuFuture>>>> {
         if self.index == self.previous_index {
             return None;
         }
@@ -166,17 +166,6 @@ impl QueueFamilyIndices {
     // }
 }
 
-type RenderPresentFuture = FenceSignalFuture<
-    PresentFuture<
-        CommandBufferExecFuture<
-            JoinFuture<
-                Box<dyn GpuFuture>,
-                SwapchainAcquireFuture
-            >
-        >
-    >
->;
-
 #[allow(unused)]
 pub struct RenderContext {
     this: Weak<RefCell<Self>>,
@@ -191,10 +180,9 @@ pub struct RenderContext {
     swapchain_images: Option<Vec<Arc<Image>>>,
     swapchain_image_views: Option<Vec<Arc<ImageView>>>,
     swapchain_framebuffers: Option<Vec<Arc<Framebuffer>>>,
-    swapchain_command_buffers: Option<Vec<Arc<PrimaryAutoCommandBuffer>>>,
-    frames_in_flight: Option<Rc<RefCell<FramesInFlight<RenderPresentFuture>>>>,
+    swapchain_command_buffers: Option<Vec<Vec<Arc<PrimaryAutoCommandBuffer>>>>,
+    frames_in_flight: Option<Rc<RefCell<FramesInFlight>>>,
     render_process: Option<Arc<RenderProcess>>,
-    // command_pool: Option<Arc<CommandPool>>,
     memory_allocator: Option<Arc<StandardMemoryAllocator>>,
     command_buffer_allocator: Option<Arc<StandardCommandBufferAllocator>>,
     descriptor_set_allocator: Option<Arc<StandardDescriptorSetAllocator>>,
@@ -282,13 +270,13 @@ impl RenderContext {
     pub fn try_swapchain_framebuffers(&self) -> anyhow::Result<Vec<Arc<Framebuffer>>> {
         self.swapchain_framebuffers.clone().ok_or(anyhow!(RenderError::NotCreated("Vec<Framebuffer> (creating from Vec<Image> creating by Swapchain)")))
     }
-    fn try_swapchain_command_buffers(&self) -> anyhow::Result<Vec<Arc<PrimaryAutoCommandBuffer>>> {
-        self.swapchain_command_buffers.clone().ok_or(anyhow!(RenderError::NotCreated("Vec<PrimaryAutoCommandBuffer> (creating from Vec<Framebuffer> creating from Vec<Image> creating by Swapchain)")))
+    fn try_swapchain_command_buffers(&self) -> anyhow::Result<Vec<Vec<Arc<PrimaryAutoCommandBuffer>>>> {
+        self.swapchain_command_buffers.clone().ok_or(anyhow!(RenderError::NotCreated("Vec<Vec<PrimaryAutoCommandBuffer>> (creating from Vec<Framebuffer> creating from Vec<Image> creating by Swapchain)")))
     }
     pub fn try_queue(&self) -> anyhow::Result<Arc<Queue>> {
         self.queue.clone().ok_or(anyhow!(RenderError::NotCreated("Device (logical)")))
     }
-    pub fn try_frames_in_flight(&self) -> anyhow::Result<Rc<RefCell<FramesInFlight<RenderPresentFuture>>>> {
+    pub fn try_frames_in_flight(&self) -> anyhow::Result<Rc<RefCell<FramesInFlight>>> {
         self.frames_in_flight.clone().ok_or(anyhow!(RenderError::NotCreated("FramesInFlight")))
     }
     fn try_render_process(&self) -> anyhow::Result<Arc<RenderProcess>> {
@@ -625,76 +613,86 @@ impl RenderContext {
         ).map_err(|err| anyhow!(err))
     }
 
-    pub fn create_command_buffers_for_swapchain_framebuffers(&mut self, inst_count: u32) -> anyhow::Result<()> {
+    pub fn create_command_buffers_for_swapchain_framebuffers(&mut self, offsets: Vec<[u32; 3]>) -> anyhow::Result<()> {
         self.swapchain_command_buffers = {
-            let mut command_buffers = vec![];
+            let mut command_buffers_per_frame = vec![];
             for f in self.try_swapchain_framebuffers()? {
-                let mut builder = self.create_auto_command_buffer_builder(CommandBufferUsage::MultipleSubmit)?;
+                let mut command_buffers = vec![];
+                for (i, o) in offsets.iter().enumerate() {
+                    let mut builder = self.create_auto_command_buffer_builder(CommandBufferUsage::MultipleSubmit)?;
 
-                let render_pass_begin_info = RenderPassBeginInfo {
-                    clear_values: vec![Some([0.25, 0.25, 0.25, 1.0].into())],
-                    ..RenderPassBeginInfo::framebuffer(f)
-                };
-                // println!("{:?}", render_pass_begin_info);
+                    let render_pass_begin_info = RenderPassBeginInfo {
+                        clear_values: vec![Some([0.25, 0.25, 0.25, 1.0].into())],
+                        ..RenderPassBeginInfo::framebuffer(f.clone())
+                    };
+                    // println!("{:?}", render_pass_begin_info);
 
-                let vertex_buffer = self.try_vertex_buffer_pair()?.clone_device();
-                // let vertex_count = vertex_buffer.len();
+                    let vertex_buffer = self.try_vertex_buffer_pair()?.clone_device();
+                    // let vertex_count = vertex_buffer.len();
 
-                let index_buffer = self.try_index_buffer_pair()?.clone_device();
-                let index_count = index_buffer.len();
+                    let index_buffer = self.try_index_buffer_pair()?.clone_device();
+                    let index_count = index_buffer.len();
 
-                let pipeline = self.try_render_process()?.pipeline();
-                let layout = pipeline.layout().clone();
-                
-                const DESCRIPTOR_SET_LAYOUT_INDEX: usize = 0;
-                let descriptor_set_layout = layout.set_layouts().get(DESCRIPTOR_SET_LAYOUT_INDEX).unwrap().clone();
-                let descriptor_set = DescriptorSet::new(
-                    self.try_descriptor_set_allocator()?,
-                    descriptor_set_layout,
-                    [
-                        WriteDescriptorSet::buffer(
-                            0,
-                            self.try_mvp_buffer_pair()?.clone_device()
-                        ),
-                        // WriteDescriptorSet::buffer(
-                        //     1,
-                        //     self.try_material_buffer_pair()?.clone_device()
-                        // )
-                    ],
-                    []
-                )?;
-                
-                unsafe {
-                    builder
-                        .begin_render_pass(
-                            render_pass_begin_info,
-                            SubpassBeginInfo {
-                                contents: SubpassContents::Inline,
-                                ..Default::default()
-                            }
-                        )?
-                        .bind_pipeline_graphics(pipeline.clone())?
-                        .bind_vertex_buffers(0, vertex_buffer.clone())?
-                        .bind_descriptor_sets(
-                            PipelineBindPoint::Graphics,
-                            layout.clone(),
-                            0,
-                            descriptor_set
-                        )?
-                        .bind_index_buffer(index_buffer)?
-                        .push_constants(
-                            layout,
-                            0,
-                            (*self.try_material_buffer_pair()?.clone_host().read()?).clone()
-                        )?
-                        .draw_indexed(index_count.try_into()?, inst_count, 0, 0, 0)?
-                        .end_render_pass(Default::default())?;
+                    let pipeline = self.try_render_process()?.pipeline();
+                    let layout = pipeline.layout().clone();
+                    
+                    const DESCRIPTOR_SET_LAYOUT_INDEX: usize = 0;
+                    let descriptor_set_layout = layout.set_layouts().get(DESCRIPTOR_SET_LAYOUT_INDEX).unwrap().clone();
+                    let descriptor_set = DescriptorSet::new(
+                        self.try_descriptor_set_allocator()?,
+                        descriptor_set_layout,
+                        [
+                            WriteDescriptorSet::buffer(
+                                0,
+                                self.try_mvp_buffer_pair()?.clone_device()
+                            ),
+                            // WriteDescriptorSet::buffer(
+                            //     1,
+                            //     self.try_material_buffer_pair()?.clone_device()
+                            // )
+                        ],
+                        []
+                    )?;
+                    
+                    unsafe {
+                        builder
+                            .begin_render_pass(
+                                render_pass_begin_info,
+                                SubpassBeginInfo {
+                                    contents: SubpassContents::Inline,
+                                    ..Default::default()
+                                }
+                            )?
+                            .bind_pipeline_graphics(pipeline.clone())?
+                            .bind_vertex_buffers(0, vertex_buffer.clone())?
+                            .bind_descriptor_sets(
+                                PipelineBindPoint::Graphics,
+                                layout.clone(),
+                                0,
+                                descriptor_set
+                            )?
+                            .bind_index_buffer(index_buffer)?
+                            .push_constants(
+                                layout,
+                                0,
+                                (*self.try_material_buffer_pair()?.clone_host().read()?).clone()
+                            )?
+                            .draw_indexed(o[2],
+                                1,
+                                o[1],
+                                o[0] as i32,
+                                0
+                            )?
+                            .end_render_pass(Default::default())?;
+                    }
+
+                    command_buffers.push(builder.build()?);
                 }
-
-                command_buffers.push(builder.build()?);
+                
+                command_buffers_per_frame.push(command_buffers);
             }
 
-            Some(command_buffers)
+            Some(command_buffers_per_frame)
         };
 
         Ok(())
@@ -911,16 +909,21 @@ impl RenderContext {
             }
         };
 
-        let future = previous_future
-            .join(acquire_future)
-            .then_execute(
-                self.try_queue()?,
-                self.try_swapchain_command_buffers()?[image_index as usize].clone()
-            )?
+        let queue = self.try_queue()?;
+
+        let mut future = previous_future
+            .join(acquire_future).boxed();
+        
+        for c in self.try_swapchain_command_buffers()?[image_index as usize].iter() {
+            future = future
+                .then_execute(queue.clone(), c.clone())?.boxed();
+        }
+
+        let future = future
             .then_swapchain_present(
                 self.try_queue()?,
                 SwapchainPresentInfo::swapchain_image_index(self.try_swapchain()?, image_index)
-            )
+            ).boxed()
             .then_signal_fence_and_flush()?;
 
         frames_in_flight.borrow_mut().set(image_index as usize, Arc::new(future));

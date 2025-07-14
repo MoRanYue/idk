@@ -3,7 +3,7 @@ vulkano_shaders::shader! {
     src: r"
         #version 460
 
-        layout(location = 0) in vec2 tex_cord;
+        layout(location = 0) in vec4 tex_cord;
 
         layout(location = 0) out vec4 out_color;
 
@@ -14,7 +14,7 @@ vulkano_shaders::shader! {
         } pc;
 
         void main() {
-            out_color = vec4(pc.color, 1.0);
+            out_color = tex_cord;
             // out_color = vec4(pc.color, 1.0) * texture(Sampler, tex_cord);
         }
     "
