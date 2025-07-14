@@ -1,32 +1,31 @@
 pub mod error;
 pub mod shaders;
-pub mod vertex;
-pub mod material;
+pub mod info;
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
-use std::iter;
-use std::thread::{self, JoinHandle, Thread};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use anyhow::anyhow;
+use vulkano::shader::ShaderStages;
 use winit::window::Window;
 use winit::raw_window_handle::RawWindowHandle;
 use vulkano::buffer::{Buffer, BufferCreateInfo, BufferUsage, Subbuffer};
 use vulkano::descriptor_set::allocator::{StandardDescriptorSetAllocator, StandardDescriptorSetAllocatorCreateInfo};
 use vulkano::descriptor_set::{DescriptorSet, WriteDescriptorSet};
 use vulkano::memory::allocator::{AllocationCreateInfo, MemoryTypeFilter, StandardMemoryAllocator};
-use vulkano::format::{ClearValue, Format};
+use vulkano::format::Format;
 use vulkano::render_pass::{Framebuffer, FramebufferCreateInfo, RenderPass};
 use vulkano::pipeline::graphics::viewport::{Scissor, Viewport, ViewportState};
 use vulkano::pipeline::graphics::input_assembly::{InputAssemblyState, PrimitiveTopology};
-use vulkano::pipeline::graphics::vertex_input::{Vertex, VertexDefinition, VertexInputState};
+use vulkano::pipeline::graphics::vertex_input::{Vertex, VertexDefinition};
 use vulkano::pipeline::graphics::multisample::MultisampleState;
 use vulkano::pipeline::graphics::rasterization::{CullMode, FrontFace, PolygonMode, RasterizationState};
 use vulkano::pipeline::graphics::color_blend::{ColorBlendAttachmentState, ColorBlendState};
 use vulkano::pipeline::graphics::GraphicsPipelineCreateInfo;
-use vulkano::pipeline::layout::PipelineDescriptorSetLayoutCreateInfo;
+use vulkano::pipeline::layout::{PipelineDescriptorSetLayoutCreateInfo, PipelineLayoutCreateInfo, PushConstantRange};
 use vulkano::pipeline::{GraphicsPipeline, Pipeline, PipelineBindPoint, PipelineLayout, PipelineShaderStageCreateInfo};
 use vulkano::image::view::{ImageView, ImageViewCreateInfo};
 use vulkano::image::{Image, ImageUsage, SampleCount};
@@ -37,12 +36,12 @@ use vulkano::device::physical::{PhysicalDevice, PhysicalDeviceType};
 use vulkano::device::{Device, DeviceCreateInfo, DeviceExtensions, DeviceFeatures, Queue, QueueCreateInfo, QueueFlags};
 use vulkano::command_buffer::allocator::{StandardCommandBufferAllocator, StandardCommandBufferAllocatorCreateInfo};
 use vulkano::command_buffer::{AutoCommandBufferBuilder, CommandBufferExecFuture, CommandBufferUsage, CopyBufferInfo, PrimaryAutoCommandBuffer, RenderPassBeginInfo, SubpassBeginInfo, SubpassContents};
-use vulkano::sync::future::{FenceSignalFuture, JoinFuture, NowFuture};
+use vulkano::sync::future::{FenceSignalFuture, JoinFuture};
 use vulkano::sync::{self, GpuFuture};
 use error::RenderError;
+use crate::app::error::AppError;
 use shaders::SimpleShader;
-use vertex::SimpleVertex;
-use material::SimpleMaterial;
+use info::{SimpleMaterial, SimpleVertex, Mvp};
 
 pub struct FramesInFlight<T: GpuFuture> {
     futures: Vec<Arc<T>>,
@@ -99,14 +98,52 @@ impl<T: GpuFuture> FramesInFlight<T> {
     }
 }
 
-// impl<T: GpuFuture> Iterator for FramesInFlight<T> {
-//     type Item = Arc<T>;
+#[derive(Debug, Clone)]
+pub struct BufferPair<T: ?Sized> {
+    ctx: Weak<RefCell<RenderContext>>,
+    host: Subbuffer<T>,
+    device: Subbuffer<T>
+}
 
-//     fn next(&mut self) -> Option<Self::Item> {
-//         self.set_index(self.index + 1);
-//         self.futures.get(self.index).map(|f| f.clone())
-//     }
-// }
+impl<T: ?Sized> BufferPair<T> {
+    fn new(
+        ctx: Weak<RefCell<RenderContext>>,
+        host: Subbuffer<T>,
+        device: Subbuffer<T>
+    ) -> Self {
+        Self { ctx, device, host }
+    }
+
+    pub fn clone_host(&self) -> Subbuffer<T> {
+        self.host.clone()
+    }
+
+    pub fn clone_device(&self) -> Subbuffer<T> {
+        self.device.clone()
+    }
+
+    pub fn copy_to_device(&self) -> anyhow::Result<()> {
+        let ctx = RenderContext::upgrade_weak_self(self.ctx.clone())?;
+        let ctx = ctx.try_borrow()?;
+
+        let mut builder = ctx.create_auto_command_buffer_builder(CommandBufferUsage::OneTimeSubmit)?;
+
+        builder.copy_buffer(CopyBufferInfo::buffers(
+            self.host.clone(),
+            self.device.clone()
+        ))?;
+
+        let command_buffer = builder.build()?;
+
+        let future = sync::now(ctx.try_device()?)
+            .then_execute(ctx.try_queue()?, command_buffer)?
+            .then_signal_fence_and_flush()?;
+
+        future.wait(None)?;
+
+        Ok(())
+    }
+}
 
 pub struct QueueFamilyIndices {
     graphics: u32,
@@ -142,6 +179,7 @@ type RenderPresentFuture = FenceSignalFuture<
 
 #[allow(unused)]
 pub struct RenderContext {
+    this: Weak<RefCell<Self>>,
     lib: Arc<VulkanLibrary>,
     inst: Arc<Instance>,
     surface: Option<Arc<Surface>>,
@@ -160,15 +198,17 @@ pub struct RenderContext {
     memory_allocator: Option<Arc<StandardMemoryAllocator>>,
     command_buffer_allocator: Option<Arc<StandardCommandBufferAllocator>>,
     descriptor_set_allocator: Option<Arc<StandardDescriptorSetAllocator>>,
-    device_vertex_buffer: Option<Subbuffer<[SimpleVertex]>>,
-    device_material_buffers: Option<Rc<Vec<Subbuffer<SimpleMaterial>>>>,
+    vertex_buffer_pair: Option<BufferPair<[SimpleVertex]>>,
+    material_buffer_pair: Option<BufferPair<SimpleMaterial>>,
+    index_buffer_pair: Option<BufferPair<[u32]>>,
+    mvp_buffer_pair: Option<BufferPair<Mvp>>,
 }
 
 impl RenderContext {
     fn new(
         enabled_extensions: InstanceExtensions,
         enabled_layers: Vec<String>
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<Rc<RefCell<Self>>> {
         let lib = VulkanLibrary::new()?;
         let inst = Instance::new(
             lib.clone(),
@@ -183,7 +223,8 @@ impl RenderContext {
             }
         )?;
 
-        Ok(Self {
+        Ok(Rc::new_cyclic(|this| RefCell::new(Self {
+            this: this.clone(),
             lib,
             inst,
             surface: None,
@@ -199,14 +240,21 @@ impl RenderContext {
             frames_in_flight: None,
             render_process: None,
             memory_allocator: None,
-            // command_pool: None
             command_buffer_allocator: None,
             descriptor_set_allocator: None,
-            device_vertex_buffer: None,
-            device_material_buffers: None
-        })
+            vertex_buffer_pair: None,
+            material_buffer_pair: None,
+            index_buffer_pair: None,
+            mvp_buffer_pair: None
+        })))
     }
 
+    fn upgrade_weak_self(this: Weak<RefCell<Self>>) -> anyhow::Result<Rc<RefCell<Self>>> {
+        this.upgrade().ok_or(anyhow!(AppError::ReferenceIsUsing("RenderContext")))
+    }
+    fn weak_self(&self) -> Weak<RefCell<Self>> {
+        self.this.clone()
+    }
     pub fn inst(&self) -> Arc<Instance> {
         self.inst.clone()
     }
@@ -255,15 +303,17 @@ impl RenderContext {
     fn try_command_buffer_allocator(&self) -> anyhow::Result<Arc<StandardCommandBufferAllocator>> {
         self.command_buffer_allocator.clone().ok_or(anyhow!(RenderError::NotCreated("StandardCommandBufferAllocator")))
     }
-    fn take_device_vertex_buffer(&mut self) -> anyhow::Result<Subbuffer<[SimpleVertex]>> {
-        self.device_vertex_buffer.take().ok_or(anyhow!(RenderError::NotCreated("Vertex buffer (device)")))
+    pub fn try_vertex_buffer_pair(&self) -> anyhow::Result<&BufferPair<[SimpleVertex]>> {
+        self.vertex_buffer_pair.as_ref().ok_or(anyhow!(RenderError::NotCreated("BufferPair<[SimpleVertex]>")))
     }
-    fn clone_device_vertex_buffer(&mut self) -> anyhow::Result<Subbuffer<[SimpleVertex]>> {
-        self.device_vertex_buffer.clone().ok_or(anyhow!(RenderError::NotCreated("Vertex buffer (device)")))
+    pub fn try_material_buffer_pair(&self) -> anyhow::Result<&BufferPair<SimpleMaterial>> {
+        self.material_buffer_pair.as_ref().ok_or(anyhow!(RenderError::NotCreated("BufferPair<SimpleMaterial>")))
     }
-    fn clone_device_material_buffer(&self, index: usize) -> anyhow::Result<Subbuffer<SimpleMaterial>> {
-        self.device_material_buffers.clone().ok_or(anyhow!(RenderError::NotCreated("Material buffers (device)")))?
-            .get(index).cloned().ok_or(anyhow!(RenderError::Unavailable("Material buffer (device)")))
+    pub fn try_index_buffer_pair(&self) -> anyhow::Result<&BufferPair<[u32]>> {
+        self.index_buffer_pair.as_ref().ok_or(anyhow!(RenderError::NotCreated("BufferPair<[u16]> (index buffer pair)")))
+    }
+    pub fn try_mvp_buffer_pair(&self) -> anyhow::Result<&BufferPair<Mvp>> {
+        self.mvp_buffer_pair.as_ref().ok_or(anyhow!(RenderError::NotCreated("BufferPair<Mvp>")))
     }
 
     pub fn print_all_extensions_name(&self) -> anyhow::Result<()> {
@@ -449,9 +499,6 @@ impl RenderContext {
         if self.try_swapchain_framebuffers().is_ok() {
             self.create_framebuffers_for_swapchain_images()?;
         }
-        if self.try_swapchain_command_buffers().is_ok() {
-            self.create_command_buffers_for_swapchain_framebuffers()?;
-        }
         if self.try_render_process().is_ok() {
             self.create_render_process_to_swapchain_images(size.width as u16, size.height as u16)?;
         }
@@ -578,33 +625,42 @@ impl RenderContext {
         ).map_err(|err| anyhow!(err))
     }
 
-    pub fn create_command_buffers_for_swapchain_framebuffers(&mut self) -> anyhow::Result<()> {
+    pub fn create_command_buffers_for_swapchain_framebuffers(&mut self, inst_count: u32) -> anyhow::Result<()> {
         self.swapchain_command_buffers = {
             let mut command_buffers = vec![];
-            for (i, f) in self.try_swapchain_framebuffers()?.into_iter().enumerate() {
+            for f in self.try_swapchain_framebuffers()? {
                 let mut builder = self.create_auto_command_buffer_builder(CommandBufferUsage::MultipleSubmit)?;
 
                 let render_pass_begin_info = RenderPassBeginInfo {
-                    clear_values: vec![Some([0.1, 0.1, 0.1, 1.0].into())],
+                    clear_values: vec![Some([0.25, 0.25, 0.25, 1.0].into())],
                     ..RenderPassBeginInfo::framebuffer(f)
                 };
                 // println!("{:?}", render_pass_begin_info);
 
-                let vertex_buffer = self.clone_device_vertex_buffer()?;
-                let vertex_count = vertex_buffer.len();
+                let vertex_buffer = self.try_vertex_buffer_pair()?.clone_device();
+                // let vertex_count = vertex_buffer.len();
+
+                let index_buffer = self.try_index_buffer_pair()?.clone_device();
+                let index_count = index_buffer.len();
 
                 let pipeline = self.try_render_process()?.pipeline();
                 let layout = pipeline.layout().clone();
                 
-                let descriptor_set_layout_index = 0;
-                let descriptor_set_layout = layout.set_layouts().get(descriptor_set_layout_index).unwrap().clone();
+                const DESCRIPTOR_SET_LAYOUT_INDEX: usize = 0;
+                let descriptor_set_layout = layout.set_layouts().get(DESCRIPTOR_SET_LAYOUT_INDEX).unwrap().clone();
                 let descriptor_set = DescriptorSet::new(
                     self.try_descriptor_set_allocator()?,
                     descriptor_set_layout,
-                    [WriteDescriptorSet::buffer(
-                        0,
-                        self.clone_device_material_buffer(i)?
-                    )],
+                    [
+                        WriteDescriptorSet::buffer(
+                            0,
+                            self.try_mvp_buffer_pair()?.clone_device()
+                        ),
+                        // WriteDescriptorSet::buffer(
+                        //     1,
+                        //     self.try_material_buffer_pair()?.clone_device()
+                        // )
+                    ],
                     []
                 )?;
                 
@@ -621,11 +677,17 @@ impl RenderContext {
                         .bind_vertex_buffers(0, vertex_buffer.clone())?
                         .bind_descriptor_sets(
                             PipelineBindPoint::Graphics,
-                            layout,
-                            descriptor_set_layout_index as u32,
+                            layout.clone(),
+                            0,
                             descriptor_set
                         )?
-                        .draw(vertex_count.try_into()?, 1, 0, 0)?
+                        .bind_index_buffer(index_buffer)?
+                        .push_constants(
+                            layout,
+                            0,
+                            (*self.try_material_buffer_pair()?.clone_host().read()?).clone()
+                        )?
+                        .draw_indexed(index_count.try_into()?, inst_count, 0, 0, 0)?
                         .end_render_pass(Default::default())?;
                 }
 
@@ -663,10 +725,8 @@ impl RenderContext {
         Ok(())
     }
 
-    pub fn create_vertex_buffers_and_copy(&mut self, vertices: Vec<SimpleVertex>) -> anyhow::Result<()> {
-        let len = vertices.len();
-
-        let host_vertex_buffer = Buffer::from_iter(
+    pub fn create_vertex_buffer_pair(&mut self, len: u64) -> anyhow::Result<()> {
+        let host_vertex_buffer = Buffer::new_slice(
             self.try_memory_allocator()?,
             BufferCreateInfo {
                 usage: BufferUsage::TRANSFER_SRC,
@@ -676,7 +736,7 @@ impl RenderContext {
                 memory_type_filter: MemoryTypeFilter::PREFER_HOST | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
                 ..Default::default()
             },
-            vertices
+            len
         )?;
 
         let device_vertex_buffer = Buffer::new_slice(
@@ -689,81 +749,126 @@ impl RenderContext {
                 memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
                 ..Default::default()
             },
-            len as u64
+            len
         )?;
 
-        let mut builder = self.create_auto_command_buffer_builder(CommandBufferUsage::OneTimeSubmit)?;
+        let buffer_pair = BufferPair::new(
+            self.weak_self(),
+            host_vertex_buffer.clone(),
+            device_vertex_buffer
+        );
 
-        builder.copy_buffer(CopyBufferInfo::buffers(
-            host_vertex_buffer,
-            device_vertex_buffer.clone()
-        ))?;
-
-        let command_buffer = builder.build()?;
-
-        let future = sync::now(self.try_device()?)
-            .then_execute(self.try_queue()?, command_buffer)?
-            .then_signal_fence_and_flush()?;
-
-        future.wait(None)?;
-
-        self.device_vertex_buffer = Some(device_vertex_buffer);
+        self.vertex_buffer_pair = Some(buffer_pair);
 
         Ok(())
     }
 
-    pub fn create_material_buffers_and_copy(&mut self, materials: Vec<SimpleMaterial>) -> anyhow::Result<()> {
-        let mut futures = vec![];
-        let mut device_material_buffers = vec![];
-        for m in materials {
-            let host_material_buffer = Buffer::from_data(
-                self.try_memory_allocator()?,
-                BufferCreateInfo {
-                    usage: BufferUsage::TRANSFER_SRC,
-                    ..Default::default()
-                },
-                AllocationCreateInfo {
-                    memory_type_filter: MemoryTypeFilter::PREFER_HOST | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
-                    ..Default::default()
-                },
-                m
-            )?;
+    pub fn create_material_buffer_pair(&mut self) -> anyhow::Result<()> {
+        let host_material_buffer = Buffer::new_sized(
+            self.try_memory_allocator()?,
+            BufferCreateInfo {
+                usage: BufferUsage::TRANSFER_SRC,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_HOST | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                ..Default::default()
+            }
+        )?;
 
-            let device_material_buffer = Buffer::new_sized(
-                self.try_memory_allocator()?,
-                BufferCreateInfo {
-                    usage: BufferUsage::TRANSFER_DST | BufferUsage::UNIFORM_BUFFER,
-                    ..Default::default()
-                },
-                AllocationCreateInfo {
-                    memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
-                    ..Default::default()
-                }
-            )?;
+        let device_material_buffer = Buffer::new_sized(
+            self.try_memory_allocator()?,
+            BufferCreateInfo {
+                usage: BufferUsage::TRANSFER_DST | BufferUsage::UNIFORM_BUFFER,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+                ..Default::default()
+            }
+        )?;
 
-            let mut builder = self.create_auto_command_buffer_builder(CommandBufferUsage::OneTimeSubmit)?;
+        let buffer_pair = BufferPair::new(
+            self.weak_self(),
+            host_material_buffer.clone(),
+            device_material_buffer
+        );
 
-            builder.copy_buffer(CopyBufferInfo::buffers(
-                host_material_buffer,
-                device_material_buffer.clone()
-            ))?;
+        self.material_buffer_pair = Some(buffer_pair);
 
-            let command_buffer = builder.build()?;
+        Ok(())
+    }
 
-            futures.push(
-                sync::now(self.try_device()?)
-                    .then_execute(self.try_queue()?, command_buffer)?
-                    .then_signal_fence_and_flush()?
-            );
+    pub fn create_index_buffer_pair(&mut self, len: u64) -> anyhow::Result<()> {
+        let host_index_buffer = Buffer::new_slice(
+            self.try_memory_allocator()?,
+            BufferCreateInfo {
+                usage: BufferUsage::TRANSFER_SRC,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_HOST | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                ..Default::default()
+            },
+            len
+        )?;
 
-            device_material_buffers.push(device_material_buffer);
-        }
+        let device_index_buffer = Buffer::new_slice(
+            self.try_memory_allocator()?,
+            BufferCreateInfo {
+                usage: BufferUsage::TRANSFER_DST | BufferUsage::INDEX_BUFFER,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+                ..Default::default()
+            },
+            len
+        )?;
 
-        for f in futures {
-            f.wait(None)?;
-        }
+        let buffer_pair = BufferPair::new(
+            self.weak_self(),
+            host_index_buffer.clone(),
+            device_index_buffer
+        );
 
-        self.device_material_buffers = Some(Rc::new(device_material_buffers));
+        self.index_buffer_pair = Some(buffer_pair);
+
+        Ok(())
+    }
+
+    pub fn create_mvp_buffer_pair(&mut self) -> anyhow::Result<()> {
+        let host_mvp_buffer = Buffer::new_sized(
+            self.try_memory_allocator()?,
+            BufferCreateInfo {
+                usage: BufferUsage::TRANSFER_SRC,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_HOST | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                ..Default::default()
+            }
+        )?;
+
+        let device_mvp_buffer = Buffer::new_sized(
+            self.try_memory_allocator()?,
+            BufferCreateInfo {
+                usage: BufferUsage::TRANSFER_DST | BufferUsage::UNIFORM_BUFFER,
+                ..Default::default()
+            },
+            AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE,
+                ..Default::default()
+            }
+        )?;
+
+        let buffer_pair = BufferPair::new(
+            self.weak_self(),
+            host_mvp_buffer,
+            device_mvp_buffer
+        );
+
+        self.mvp_buffer_pair = Some(buffer_pair);
 
         Ok(())
     }
@@ -847,8 +952,15 @@ impl RenderProcess {
             PipelineShaderStageCreateInfo::new(fs)
         ].into_iter().collect();
 
-        let layout_create_info = PipelineDescriptorSetLayoutCreateInfo::from_stages(&stages)
-            .into_pipeline_layout_create_info(device.clone())?;
+        let layout_create_info = PipelineLayoutCreateInfo {
+            push_constant_ranges: vec![PushConstantRange {
+                stages: ShaderStages::VERTEX,
+                size: size_of::<SimpleMaterial>() as u32,
+                ..Default::default()
+            }],
+            ..PipelineDescriptorSetLayoutCreateInfo::from_stages(&stages)
+            .into_pipeline_layout_create_info(device.clone())?
+        };
         // println!("{:?}", layout_create_info);
         let layout = PipelineLayout::new(
             device.clone(),
@@ -887,7 +999,7 @@ impl RenderProcess {
                 }),
                 vertex_input_state: Some(vertex_input_state),
                 rasterization_state: Some(RasterizationState {
-                    cull_mode: CullMode::Back,
+                    cull_mode: CullMode::None,
                     front_face: FrontFace::Clockwise,
                     polygon_mode: PolygonMode::Fill,
                     ..Default::default()
@@ -934,7 +1046,7 @@ impl RenderProcess {
 }
 
 pub struct Renderer {
-    ctx: RenderContext,
+    ctx: Rc<RefCell<RenderContext>>,
     fps_thread: Option<JoinHandle<()>>,
     fps: Arc<AtomicU32>,
     frame_count: Arc<AtomicU32>
@@ -959,6 +1071,10 @@ impl Renderer {
         })
     }
 
+    pub fn ctx(&self) -> Rc<RefCell<RenderContext>> {
+        self.ctx.clone()
+    }
+
     pub fn start_fps_thread(&mut self) {
         let fps = self.fps.clone();
         let frame_count = self.frame_count.clone();
@@ -978,13 +1094,6 @@ impl Renderer {
 
     pub fn inc_frame_count(&self) {
         self.frame_count.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn mut_ctx(&mut self) -> &mut RenderContext {
-        &mut self.ctx
-    }
-    pub fn ctx(&self) -> &RenderContext {
-        &self.ctx
     }
 
     pub fn get_platform_surface_inst_extensions(raw_window_handle: &RawWindowHandle) -> InstanceExtensions {

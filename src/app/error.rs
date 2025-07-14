@@ -4,8 +4,8 @@ use thiserror::Error;
 pub enum AppError {
     #[error("{0} has not been created yet")]
     NotCreated(&'static str),
-    #[error("There is something else using this reference")]
-    ReferenceIsUsingByOthers,
+    #[error("{0} is now using by others")]
+    ReferenceIsUsing(&'static str),
     #[error(transparent)]
     Other(#[from] anyhow::Error)
 }
