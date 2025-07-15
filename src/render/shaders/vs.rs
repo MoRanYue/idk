@@ -16,14 +16,6 @@ vulkano_shaders::shader! {
 
         void main() {
             gl_Position = mvp.projection * mvp.view * mvp.model * vec4(position, 1.0);
-
-            vec3 np = normalize(position);
-            out_tex_cord = vec4(
-                max(np.x, 0),
-                max(np.y, 0),
-                max(np.z, 0),
-                1.0
-            );
         }
     "
 }

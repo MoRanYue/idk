@@ -1,8 +1,7 @@
 use std::cell::RefCell;
-use std::f32::consts::{FRAC_PI_2, TAU};
 use std::fmt::{self, Debug, Display, Formatter};
-use nalgebra::{Point3, Scale3};
-use nalgebra_glm::{Mat4, Vec2, Vec3};
+use nalgebra::{Point3, Scale3, Unit, UnitQuaternion};
+use nalgebra_glm::{Mat3, Mat4, Vec2, Vec3};
 use vulkano::buffer::BufferContents;
 use vulkano::pipeline::graphics::vertex_input::Vertex;
 
@@ -99,7 +98,7 @@ impl Display for Mvp {
 }
 
 pub type Position = Point3<f32>;
-pub type Rotation = Vec3;
+pub type Rotation = UnitQuaternion<f32>;
 pub type Scale = Scale3<f32>;
 
 #[derive(Debug, Clone)]
@@ -130,16 +129,38 @@ impl Transform {
     pub fn identity() -> Self {
         Self {
             position: Position::origin(),
-            rotation: Rotation::zeros(),
+            rotation: Rotation::identity(),
             scale: Scale::identity()
         }
+    }
+
+    // pub fn rodrigues_rotation(axis: Vec3, angle: f32) -> Mat4 {
+    //     let k = Unit::new_normalize(axis);
+
+    //     let k_vec = k.into_inner();
+    //     let k_cross_mat = k_vec.cross_matrix();
+
+    //     let k_2 = k_cross_mat * k_cross_mat;
+
+    //     let (sin, cos) = angle.sin_cos();
+
+    //     (
+    //         Mat3::identity() +
+    //             sin * k_cross_mat +
+    //             (1.0 - cos) * k_2
+    //     ).to_homogeneous()
+    // }
+    pub fn rotate_around_axis(&mut self, axis: Vec3, angle: f32) {
+        let axis_unit = Unit::new_normalize(axis);
+        let quat = UnitQuaternion::from_axis_angle(&axis_unit, angle);
+        self.rotation = quat * self.rotation;
     }
 
     pub fn translate_mat(&self) -> Mat4 {
         Mat4::new_translation(&self.position.coords)
     }
     pub fn rotation_mat(&self) -> Mat4 {
-        Mat4::new_rotation(self.rotation)
+        self.rotation.to_homogeneous()
     }
     pub fn scale_mat(&self) -> Mat4 {
         self.scale.to_homogeneous()
@@ -147,14 +168,14 @@ impl Transform {
     pub fn model_mat(&self) -> Mat4 {
         self.translate_mat() * self.rotation_mat() * self.scale_mat()
     }
+    pub fn right_vec(&self) -> Vec3 {
+        -self.rotation_mat().column(0).xyz()
+    }
     pub fn forward_vec(&self) -> Vec3 {
         self.rotation_mat().column(1).xyz()
     }
     pub fn up_vec(&self) -> Vec3 {
         self.rotation_mat().column(2).xyz()
-    }
-    pub fn right_vec(&self) -> Vec3 {
-        self.rotation_mat().column(0).xyz()
     }
 }
 
@@ -220,6 +241,37 @@ impl PrimitiveActor {
 
         Self::new(transform, vertices, indices, name)
     }
+
+    pub fn cube_line(transform: Transform, size: Vec3, name: Option<String>) -> Self {
+        let size = size * 0.5;
+        let vertices = vec![
+            SimpleVertex::from(Position::from_slice(&[-size.x, size.y, size.z])),
+            SimpleVertex::from(Position::from_slice(&[size.x, size.y, size.z])),
+            SimpleVertex::from(Position::from_slice(&[size.x, -size.y, size.z])),
+            SimpleVertex::from(Position::from_slice(&[-size.x, -size.y, size.z])),
+            SimpleVertex::from(Position::from_slice(&[-size.x, size.y, -size.z])),
+            SimpleVertex::from(Position::from_slice(&[size.x, size.y, -size.z])),
+            SimpleVertex::from(Position::from_slice(&[size.x, -size.y, -size.z])),
+            SimpleVertex::from(Position::from_slice(&[-size.x, -size.y, -size.z])),
+        ];
+        let indices = vec![
+            0, 1,
+            1, 2,
+            2, 3,
+            3, 0,
+            0, 4,
+            1, 5,
+            2, 6,
+            3, 7,
+            4, 5,
+            5, 6,
+            6, 7,
+            7, 4
+        ];
+
+        Self::new(transform, vertices, indices, name)
+    }
+
     pub fn rectangle(transform: Transform, size: Vec2, name: Option<String>) -> Self {
         let size = size * 0.5;
         let vertices = vec![

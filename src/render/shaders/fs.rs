@@ -14,7 +14,7 @@ vulkano_shaders::shader! {
         } pc;
 
         void main() {
-            out_color = tex_cord;
+            out_color = vec4(pc.color, 1.0);
             // out_color = vec4(pc.color, 1.0) * texture(Sampler, tex_cord);
         }
     "

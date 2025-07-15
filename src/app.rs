@@ -1,21 +1,21 @@
 pub mod error;
 
 use std::array::IntoIter;
-use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 use std::iter::{self, Cycle};
 use std::fmt::{Display, Debug};
 use anyhow::anyhow;
-use nalgebra_glm::{Mat4, Vec2, Vec3, Vec4};
+use nalgebra::{Rotation3, UnitQuaternion};
+use nalgebra_glm::{Mat4, Vec3};
 use vulkano::device::{DeviceExtensions, DeviceFeatures};
 use vulkano::instance::InstanceExtensions;
 use winit::application::ApplicationHandler;
-use winit::dpi::PhysicalSize;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes, WindowId};
-use winit::event::{self, DeviceEvent, WindowEvent};
+use winit::event::{self, DeviceEvent, MouseScrollDelta, WindowEvent};
 use error::AppError;
 use crate::render::info::{Actor, Camera, Mvp, Position, PrimitiveActor, Projection, Rotation, SceneObject, SimpleMaterial, Transform};
 use crate::render::Renderer;
@@ -46,10 +46,7 @@ struct KeyStates {
     moving_down: KeyMapping,
     moving_left: KeyMapping,
     moving_right: KeyMapping,
-    turning_up: KeyMapping,
-    turning_down: KeyMapping,
-    turning_left: KeyMapping,
-    turning_right: KeyMapping,
+    sprinting: KeyMapping,
     changing_color: KeyMapping,
     creating_square: KeyMapping
 }
@@ -63,10 +60,7 @@ impl Default for KeyStates {
             moving_down: KeyMapping::new(KeyCode::KeyH),
             moving_left: KeyMapping::new(KeyCode::KeyA),
             moving_right: KeyMapping::new(KeyCode::KeyD),
-            turning_up: KeyMapping::new(KeyCode::ArrowUp),
-            turning_down: KeyMapping::new(KeyCode::ArrowDown),
-            turning_left: KeyMapping::new(KeyCode::ArrowLeft),
-            turning_right: KeyMapping::new(KeyCode::ArrowRight),
+            sprinting: KeyMapping::new(KeyCode::ShiftLeft),
             changing_color: KeyMapping::new(KeyCode::Space),
             creating_square: KeyMapping::new(KeyCode::KeyE)
         }
@@ -256,8 +250,8 @@ impl App {
             let index_buffer_pair = unsafe { ctx.try_index_buffer_pair().unwrap_unchecked() };
             let host_index_buffer = index_buffer_pair.clone_host();
             let mut host_index_buffer = host_index_buffer.write()?;
-            let mut pos = 0;
-            let mut offset = 0;
+            let pos = 0;
+            let offset = 0;
             // indices.into_iter().enumerate().for_each(|(i, indices)| {
             //     let len = indices.len();
             //     indices.into_iter().enumerate().for_each(|(j, index)|
@@ -297,7 +291,7 @@ impl Default for App {
             camera: Camera::new(
                 Transform {
                     position: Position::new(0.0, 0.0, 20.0),
-                    rotation: Rotation::new(0.0f32.to_radians(), 0.0f32.to_radians(), 0.0f32.to_radians()),
+                    rotation: Rotation::from_euler_angles(0.0f32.to_radians(), 0.0f32.to_radians(), 0.0f32.to_radians()),
                     ..Transform::identity()
                 },
                 [0.0, 0.0],
@@ -333,17 +327,17 @@ impl ApplicationHandler for App {
 
                 drop(ctx);
 
-                let result = self.add_actor(PrimitiveActor::square(
-                    Transform::identity(),
-                    99999.0,
-                    Some("ground".to_string())
-                ).boxed());
-                self.ok_or_print_err(result);
+                // let result = self.add_actor(PrimitiveActor::square(
+                //     Transform::identity(),
+                //     99999.0,
+                //     Some("ground".to_string())
+                // ).boxed());
+                // self.ok_or_print_err(result);
 
-                let result = self.add_actor(PrimitiveActor::cube(
+                let result = self.add_actor(PrimitiveActor::cube_line(
                     Transform {
                         position: Position::new(0.0, 0.0, 100.0),
-                        rotation: Rotation::new(0.0, 0.0, 45.0_f32.to_radians()),
+                        rotation: Rotation::from_euler_angles(0.0, 0.0, 0.0_f32.to_radians()),
                         ..Transform::identity()
                     },
                     Vec3::from_element(100.0),
@@ -396,11 +390,41 @@ impl ApplicationHandler for App {
                     return;
                 }
 
+                let camera_transform = self.camera.transform().borrow();
+                let forward = camera_transform.forward_vec();
+                let up = camera_transform.up_vec();
+                let right = camera_transform.right_vec();
+
+                println!("{}", camera_transform);
+
+                drop(camera_transform);
+                let mut camera_transform = self.camera.transform().borrow_mut();
+
+                if self.key_states.moving_forward.state.is_pressed() {
+                    camera_transform.position += forward * 5.0;
+                }
+                if self.key_states.moving_backward.state.is_pressed() {
+                    camera_transform.position += forward * -5.0;
+                }
+                if self.key_states.moving_up.state.is_pressed() {
+                    camera_transform.position += up * 5.0;
+                }
+                if self.key_states.moving_down.state.is_pressed() {
+                    camera_transform.position += up * -5.0;
+                }
+                if self.key_states.moving_left.state.is_pressed() {
+                    camera_transform.position += right * 5.0;
+                }
+                if self.key_states.moving_right.state.is_pressed() {
+                    camera_transform.position += right * -5.0;
+                }
+                drop(camera_transform);
+
                 if let Some(_) = self.ok_or_print_err(
                     ctx.create_command_buffers_for_swapchain_framebuffers(
                         vec![
                             [0, 0, self.actors[0].indices().len() as u32],
-                            [self.actors[0].vertices().len() as u32, self.actors[0].indices().len() as u32, self.actors[1].indices().len() as u32]
+                            // [self.actors[0].vertices().len() as u32, self.actors[0].indices().len() as u32, self.actors[1].indices().len() as u32]
                         ]
                     )
                 ) {
@@ -442,104 +466,58 @@ impl ApplicationHandler for App {
         let ctx = renderer.ctx();
         let ctx = ctx.borrow();
 
-        let _window = unsafe { self.try_window().unwrap_unchecked() };
+        let window = unsafe { self.try_window().unwrap_unchecked() };
 
         match event {
+            DeviceEvent::MouseWheel { delta } => {
+                if let MouseScrollDelta::PixelDelta(delta) = delta {
+                    
+                }
+            },
+            DeviceEvent::MouseMotion { delta } => {
+                let camera_transform = self.camera.transform().borrow();
+                let forward = camera_transform.forward_vec();
+                let up = camera_transform.up_vec();
+                let right = camera_transform.right_vec();
+
+                drop(camera_transform);
+
+                let mut camera_transform = self.camera.transform().borrow_mut();
+
+                camera_transform.rotate_around_axis(right, delta.1.to_radians() as f32);
+                camera_transform.rotate_around_axis(up, -delta.0.to_radians() as f32);
+            }
             DeviceEvent::Key(ev) => {
                 if let PhysicalKey::Code(key) = ev.physical_key {
                     let material_buffer_pair = ctx.try_material_buffer_pair().unwrap();
-
-                    let camera_transform = self.camera.transform().borrow();
-                    let forward = camera_transform.forward_vec();
-                    let up = camera_transform.up_vec();
-                    let right = camera_transform.right_vec();
-
-                    drop(camera_transform);
-                    let mut camera_transform = self.camera.transform().borrow_mut();
 
                     // Z ↑     ↗ Y
                     //   |   ⁄
                     //   | ⁄    X
                     //   |------→
                     if key == self.key_states.moving_forward.key {
-                        self.key_states.moving_right.state = ev.state;
-
-                        if ev.state.is_pressed() {
-                            camera_transform.position.coords +=
-                                forward * 1.0;
-                        }
+                        self.key_states.moving_forward.state = ev.state;
                     }
-                    if key == self.key_states.moving_backward.key {
-                        self.key_states.moving_left.state = ev.state;
-
-                        if ev.state.is_pressed() {
-                            camera_transform.position.coords +=
-                                forward * -1.0;
-                        }
+                    else if key == self.key_states.moving_backward.key {
+                        self.key_states.moving_backward.state = ev.state;
                     }
-                    if key == self.key_states.moving_up.key {
+                    else if key == self.key_states.moving_up.key {
                         self.key_states.moving_up.state = ev.state;
-
-                        if ev.state.is_pressed() {
-                            camera_transform.position.coords +=
-                                up * 1.0;
-                        }
                     }
-                    if key == self.key_states.moving_down.key {
+                    else if key == self.key_states.moving_down.key {
                         self.key_states.moving_down.state = ev.state;
-
-                        if ev.state.is_pressed() {
-                            camera_transform.position.coords +=
-                                up * -1.0;
-                        }
                     }
-                    if key == self.key_states.moving_left.key {
+                    else if key == self.key_states.moving_left.key {
                         self.key_states.moving_left.state = ev.state;
-
-                        if ev.state.is_pressed() {
-                            camera_transform.position.coords +=
-                                right * -1.0;
-                        }
                     }
-                    if key == self.key_states.moving_right.key {
+                    else if key == self.key_states.moving_right.key {
                         self.key_states.moving_right.state = ev.state;
-
-                        if ev.state.is_pressed() {
-                            camera_transform.position.coords +=
-                                right * 1.0;
-                        }
                     }
-
-                    if key == self.key_states.turning_up.key {
-                        self.key_states.moving_up.state = ev.state;
-
-                        if ev.state.is_pressed() {
-                            camera_transform.rotation.x += 1f32.to_radians();
-                        }
-                    }
-                    if key == self.key_states.turning_down.key {
-                        self.key_states.moving_down.state = ev.state;
-
-                        if ev.state.is_pressed() {
-                            camera_transform.rotation.x -= 1f32.to_radians();
-                        }
-                    }
-                    if key == self.key_states.turning_left.key {
-                        self.key_states.moving_left.state = ev.state;
-
-                        if ev.state.is_pressed() {
-                            camera_transform.rotation.z += 1f32.to_radians();
-                        }
-                    }
-                    if key == self.key_states.turning_right.key {
-                        self.key_states.moving_right.state = ev.state;
-
-                        if ev.state.is_pressed() {
-                            camera_transform.rotation.z -= 1f32.to_radians();
-                        }
+                    else if key == self.key_states.sprinting.key {
+                        self.key_states.sprinting.state = ev.state;
                     }
                     
-                    if key == self.key_states.changing_color.key {
+                    else if key == self.key_states.changing_color.key {
                         if ev.state.is_pressed() && !self.key_states.changing_color.state.is_pressed() {
                             let host_material_buffer = material_buffer_pair.clone_host();
                             let color = self.colors.next().unwrap();
@@ -550,20 +528,11 @@ impl ApplicationHandler for App {
                         self.key_states.changing_color.state = ev.state;
                     }
 
-                    println!("Camera transform: {}", camera_transform);
-                    drop(camera_transform);
-
-                    let result = self.make_mvp();
-                    self.ok_or_print_err(result);
-                    self.ok_or_print_err(material_buffer_pair.copy_to_device());
-
-                    drop(ctx);
-
-                    if key == self.key_states.creating_square.key {
+                    else if key == self.key_states.creating_square.key {
                         if ev.state.is_pressed() && !self.key_states.creating_square.state.is_pressed() {
                             let cube = PrimitiveActor::cube(
                                 Transform {
-                                    rotation: Rotation::new(0.0, 0.0, 45.0_f32.to_radians()),
+                                    rotation: Rotation::from_euler_angles(0.0, 0.0, 45.0_f32.to_radians()),
                                     ..Transform::identity()
                                 },
                                 Vec3::from_element(100.0),
