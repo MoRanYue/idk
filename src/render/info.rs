@@ -181,6 +181,9 @@ impl Transform {
 
 pub trait SceneObject: Debug {
     fn transform(&self) -> &RefCell<Transform>;
+    fn unsafe_transform(&self) -> &mut Transform {
+        unsafe { &mut *self.transform().as_ptr() }
+    }
     fn name(&self) -> Option<&String>;
 }
 

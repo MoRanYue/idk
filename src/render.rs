@@ -1077,6 +1077,9 @@ impl Renderer {
     pub fn ctx(&self) -> Rc<RefCell<RenderContext>> {
         self.ctx.clone()
     }
+    pub fn unsafe_ctx(&self) -> &mut RenderContext {
+        unsafe { &mut *self.ctx.as_ptr() }
+    }
 
     pub fn start_fps_thread(&mut self) {
         let fps = self.fps.clone();

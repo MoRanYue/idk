@@ -152,7 +152,7 @@ impl App {
         Ok(())
     }
 
-    fn make_mvp(&mut self) -> anyhow::Result<()> {
+    fn make_mvp(&mut self, actor_index: usize) -> anyhow::Result<()> {
         let ctx = self.try_renderer()?.ctx();
         let ctx = ctx.borrow();
         let window = self.try_window()?;
@@ -165,7 +165,7 @@ impl App {
         self.camera.size = size.into();
         
         let mvp = Mvp {
-            model: self.actors[0].transform().borrow().model_mat().into(),
+            model: self.actors[actor_index].transform().borrow().model_mat().into(),
             view: self.camera.view_mat().into(),
             projection: self.camera.projection_mat().into()
         };
@@ -320,12 +320,10 @@ impl ApplicationHandler for App {
 
             let result = self.setup_swapchain();
             if let Some(_) = self.ok_or_print_err(result) {
-                let ctx = unsafe { self.try_renderer().unwrap_unchecked() }.ctx();
-                let ctx = ctx.borrow();
+                let renderer = unsafe { self.try_renderer().unwrap_unchecked() };
+                let ctx = renderer.unsafe_ctx();
                 unsafe { ctx.try_material_buffer_pair().unwrap_unchecked() }.copy_to_device().unwrap();
                 unsafe { ctx.try_index_buffer_pair().unwrap_unchecked() }.copy_to_device().unwrap();
-
-                drop(ctx);
 
                 // let result = self.add_actor(PrimitiveActor::square(
                 //     Transform::identity(),
@@ -358,14 +356,8 @@ impl ApplicationHandler for App {
     ) {
         let window = unsafe { self.try_window().unwrap_unchecked() };
 
-        if !window.is_minimized().is_some_and(|b| b) {
-            let _result = self.make_mvp();
-        }
-
         let renderer = self.try_renderer().unwrap();
-
-        let ctx = renderer.ctx();
-        let mut ctx = ctx.borrow_mut();
+        let ctx = renderer.unsafe_ctx();
 
         match event {
             WindowEvent::CloseRequested => {
@@ -378,11 +370,12 @@ impl ApplicationHandler for App {
                 }
 
                 let result = ctx.recreate_swapchain(window);
-                drop(ctx);
-                if let Some(_) = self.ok_or_print_err(result) {
-                    let result = self.make_mvp();
-                    self.ok_or_print_err(result);
-                }
+                self.ok_or_print_err(result);
+                // drop(ctx);
+                // if let Some(_) = self.ok_or_print_err(result) {
+                //     let result = self.make_mvp();
+                //     self.ok_or_print_err(result);
+                // }
             },
             WindowEvent::RedrawRequested => {
                 if window.is_minimized().is_some_and(|b| b) {
@@ -390,15 +383,12 @@ impl ApplicationHandler for App {
                     return;
                 }
 
-                let camera_transform = self.camera.transform().borrow();
+                let camera_transform = self.camera.unsafe_transform();
                 let forward = camera_transform.forward_vec();
                 let up = camera_transform.up_vec();
                 let right = camera_transform.right_vec();
 
                 println!("{}", camera_transform);
-
-                drop(camera_transform);
-                let mut camera_transform = self.camera.transform().borrow_mut();
 
                 if self.key_states.moving_forward.state.is_pressed() {
                     camera_transform.position += forward * 5.0;
@@ -418,7 +408,12 @@ impl ApplicationHandler for App {
                 if self.key_states.moving_right.state.is_pressed() {
                     camera_transform.position += right * -5.0;
                 }
-                drop(camera_transform);
+
+                let result = self.make_mvp(0);
+                if let None = self.ok_or_print_err(result) {
+                    window.request_redraw();
+                    return;
+                }
 
                 if let Some(_) = self.ok_or_print_err(
                     ctx.create_command_buffers_for_swapchain_framebuffers(
@@ -432,11 +427,11 @@ impl ApplicationHandler for App {
                     if let Err(err) = result {
                         if let Some(RenderError::SwapchainOutOfDate) = err.downcast_ref() {
                             let result = ctx.recreate_swapchain(window.clone());
-                            drop(ctx);
-                            if let Some(_) = self.ok_or_print_err(result) {
-                                let result = self.make_mvp();
-                                self.ok_or_print_err(result);
-                            }
+                            self.ok_or_print_err(result);
+                            // if let Some(_) = self.ok_or_print_err(result) {
+                            //     let result = self.make_mvp();
+                            //     self.ok_or_print_err(result);
+                            // }
 
                             window.request_redraw();
                         }
@@ -462,9 +457,7 @@ impl ApplicationHandler for App {
             event: winit::event::DeviceEvent,
         ) {
         let renderer = self.try_renderer().unwrap();
-
-        let ctx = renderer.ctx();
-        let ctx = ctx.borrow();
+        let ctx = renderer.unsafe_ctx();
 
         let window = unsafe { self.try_window().unwrap_unchecked() };
 
